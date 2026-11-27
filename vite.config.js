@@ -4,7 +4,6 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { GET as health } from './api/health.js';
-import { POST as parse } from './api/parse.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -12,7 +11,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 function apiMiddleware(server) {
   server.middlewares.use(async (request, response, next) => {
     const url = new URL(request.url, 'http://localhost');
-    const handlers = { '/api/health': ['GET', health], '/api/parse': ['POST', parse] };
+    const handlers = { '/api/health': ['GET', health] };
     const route = handlers[url.pathname];
     if (!route) return next();
     if (request.method !== route[0]) {
@@ -20,17 +19,9 @@ function apiMiddleware(server) {
       return;
     }
     try {
-      const chunks = [];
-      let size = 0;
-      for await (const chunk of request) {
-        size += chunk.length;
-        if (size <= 16384) chunks.push(chunk);
-      }
-      if (size > 16384) return response.writeHead(413).end();
       const result = await route[1](new Request(url, {
         method: request.method,
         headers: request.headers,
-        ...(request.method === 'POST' ? { body: Buffer.concat(chunks) } : {}),
       }));
       response.writeHead(result.status, Object.fromEntries(result.headers));
       response.end(Buffer.from(await result.arrayBuffer()));

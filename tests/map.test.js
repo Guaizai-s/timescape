@@ -134,6 +134,30 @@ test('年/跨年视图（<6.5 px/day）：不显示卡片，仅保留纯横向�
   }
 });
 
+test('准备期色带不与前方卡片重叠，且显式 prepDays=0 在季/年视图不被回退为 30 天', () => {
+  const pair = normalizeSchedule({
+    entries: [
+      { id: 'early', title: '早期安排', kind: 'event', category: '备考', date: '2026-11-10', allDay: true },
+      { id: 'exam-prep', title: '六级冲刺', kind: 'event', isMilestone: true, category: '备考', date: '2026-11-25', allDay: true, prepDays: 20 },
+      { id: 'exam-zero', title: '随堂测验', kind: 'event', isMilestone: true, category: '备考', date: '2026-12-20', allDay: true, prepDays: 0 },
+    ],
+  }).entries;
+
+  const monthLayout = layoutSchedule(pair, today, { pxPerDay: 40 });
+  const earlyNode = monthLayout.nodes.find((n) => n.entry.id === 'early');
+  const prepNode = monthLayout.nodes.find((n) => n.entry.id === 'exam-prep');
+  // prepStartDay of exam-prep (Nov 5) precedes early (Nov 10), so they must occupy different rows
+  assert.notEqual(earlyNode.y, prepNode.y);
+
+  const quarterLayout = layoutSchedule(pair, today, { pxPerDay: 12 });
+  const zeroQuarter = quarterLayout.nodes.find((n) => n.entry.id === 'exam-zero');
+  assert.equal(zeroQuarter.prepDays, 0);
+
+  const yearLayout = layoutSchedule(pair, today, { pxPerDay: 1.5 });
+  const zeroYear = yearLayout.nodes.find((n) => n.entry.id === 'exam-zero');
+  assert.equal(zeroYear.prepDays, 0);
+});
+
 test('空地图有有效范围和可用的二维空间', () => {
   const layout = layoutSchedule([], today);
   assert.equal(layout.nodes.length, 0);

@@ -416,12 +416,39 @@
 /* Map Interactive Nodes */
 .map-node {
   position: absolute;
+  left: 0;
+  top: 0;
+  will-change: transform;
   overflow: hidden;
   pointer-events: auto;
   touch-action: none;
   text-align: start;
   cursor: pointer;
   color: var(--card-ink, var(--gray-12));
+}
+
+.map-node.is-foreign.mode-card,
+.map-node.is-foreign.mode-milestone-card,
+.map-node.is-foreign.mode-capsule,
+.map-node.is-foreign.mode-quarter-tag {
+  border-style: dashed;
+  opacity: 0.92;
+}
+
+.map-owner-badge {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 9999px;
+  background: var(--card);
+  border: 0.5px solid var(--card-border);
+  color: var(--card-accent);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
 }
 
 

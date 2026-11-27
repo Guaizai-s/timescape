@@ -5,6 +5,7 @@ import {
   FlagIcon,
   FolderOpenIcon,
   LayersIcon,
+  Link2Icon,
   PlusIcon,
 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
@@ -35,6 +36,7 @@ import {
 } from "@/schedule.js"
 import {
   CATEGORY_ICONS,
+  FILTER_KIND_OPTIONS,
   KIND_META,
   type FilterKind,
   type ScheduleEntry,
@@ -48,14 +50,6 @@ interface AllViewProps {
   onNewEntry: () => void
 }
 
-const FILTER_OPTIONS: { value: FilterKind; label: string }[] = [
-  { value: "all", label: "全部" },
-  { value: "milestone", label: "考试 / 比赛" },
-  { value: "event", label: "日程" },
-  { value: "task", label: "待办" },
-  { value: "notice", label: "提醒" },
-]
-
 export function AllView({
   entries,
   filter,
@@ -67,12 +61,7 @@ export function AllView({
   const refYear = nowKey.slice(0, 4)
 
   const filtered = entries
-    .filter((entry) => {
-      if (filter === "all") return true
-      if (filter === "milestone") return isMilestoneEntry(entry)
-      if (filter === "event") return entry.kind === "event" && !isMilestoneEntry(entry)
-      return entry.kind === filter
-    })
+    .filter((entry) => (filter === "all" ? true : entry.kind === filter))
     .sort(
       (a, b) =>
         a.date.localeCompare(b.date) || (a.start || "").localeCompare(b.start || "")
@@ -84,7 +73,7 @@ export function AllView({
       className="size-full overflow-y-auto overscroll-contain px-4 pt-[calc(4.4rem+env(safe-area-inset-top))] pb-[calc(6.5rem+env(safe-area-inset-bottom))]"
     >
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-4">
-        {/* Filter & Backup Action Bar */}
+        {/* Unified 3-kind filter bar matching EntryEditorDialog */}
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="glass-pill-surface rounded-full p-1">
             <ToggleGroup
@@ -96,7 +85,7 @@ export function AllView({
                 if (next) onFilterChange(next)
               }}
             >
-              {FILTER_OPTIONS.map((opt) => (
+              {FILTER_KIND_OPTIONS.map((opt) => (
                 <ToggleGroupItem
                   key={opt.value}
                   value={opt.value}
@@ -107,7 +96,9 @@ export function AllView({
               ))}
             </ToggleGroup>
           </div>
-
+          <span className="text-xs font-medium text-muted-foreground tabular-nums">
+            共 {filtered.length} 项
+          </span>
         </div>
 
         {/* Entries Grid */}
@@ -132,12 +123,17 @@ export function AllView({
               const ms = isMilestoneEntry(entry)
               const cd = ms ? countdownInfo(entry.date, nowKey) : null
               const CategoryIcon = CATEGORY_ICONS[entry.category]
-              const KindIcon = ms ? FlagIcon : KIND_META[entry.kind].icon
+              const KindIcon = KIND_META[entry.kind].icon
               const subtasks = entry.subtasks || []
               const doneSubs = subtasks.filter((s) => s.done).length
               const subPercent = subtasks.length
                 ? Math.round((doneSubs / subtasks.length) * 100)
                 : 0
+              const linkedCount =
+                entry.kind === "event"
+                  ? entries.filter((item) => item.linkId === entry.id).length
+                  : 0
+              const isForeign = Boolean(entry.ownerId && entry.ownerId !== "self")
 
               return (
                 <Card
@@ -154,8 +150,9 @@ export function AllView({
                     }
                   }}
                   className={cn(
-                    "pastel-glass-card cursor-pointer rounded-2xl ring-0 ",
-                    entry.done && "opacity-60"
+                    "pastel-glass-card relative cursor-pointer rounded-2xl ring-0",
+                    entry.done && "opacity-60",
+                    isForeign && "border-dashed opacity-90"
                   )}
                 >
                   <CardHeader>
@@ -172,8 +169,25 @@ export function AllView({
                         className="border-border bg-card text-(--card-accent)"
                       >
                         <KindIcon data-icon="inline-start" />
-                        {ms ? "考试 / 比赛" : KIND_META[entry.kind].shortLabel}
+                        {KIND_META[entry.kind].shortLabel}
                       </Badge>
+                      {ms && (
+                        <Badge
+                          variant="secondary"
+                          className="bg-card text-(--card-accent)"
+                        >
+                          <FlagIcon data-icon="inline-start" />
+                          重要节点
+                        </Badge>
+                      )}
+                      {isForeign && entry.ownerName && (
+                        <Badge
+                          variant="outline"
+                          className="border-dashed bg-card text-muted-foreground"
+                        >
+                          {entry.ownerName}
+                        </Badge>
+                      )}
                     </div>
                     {cd && (
                       <CardAction>
@@ -205,13 +219,19 @@ export function AllView({
                           提前 {entry.prepDays} 天
                         </span>
                       )}
+                      {linkedCount > 0 && (
+                        <span className="inline-flex items-center gap-1 font-medium text-(--card-accent)">
+                          <Link2Icon className="size-3.5 shrink-0" />
+                          {linkedCount} 项待办
+                        </span>
+                      )}
                     </CardDescription>
                   </CardHeader>
 
                   {subtasks.length > 0 && (
                     <CardContent className="flex flex-col gap-1.5 pt-0">
                       <div className="flex items-center justify-between text-xs font-medium text-(--card-ink)/75">
-                        <span>任务进度</span>
+                        <span>子项清单</span>
                         <span className="tabular-nums">
                           {doneSubs}/{subtasks.length}
                         </span>

@@ -4,6 +4,7 @@ import {
   dateKey,
   dayNumber,
   isDateKey,
+  isMilestoneEntry,
   shortDateLabel,
   startOfWeek,
   timeLabel,
@@ -50,6 +51,12 @@ function svg(tag, attributes = {}) {
   return node;
 }
 
+function setText(node, text) {
+  if (node && node.textContent !== text) node.textContent = text;
+}
+
+const isForeign = (entry) => Boolean(entry.ownerId && entry.ownerId !== 'self');
+
 export class ScheduleMap {
   constructor(panel, { onOpenEntry, onSelectDate, onDateChange, onLevelChange } = {}) {
     this.panel = panel;
@@ -59,6 +66,8 @@ export class ScheduleMap {
     this.onDateChange = onDateChange || (() => {});
     this.onLevelChange = onLevelChange || (() => {});
     this.entries = [];
+    this.entriesVersion = 0;
+    this.layoutCache = new Map();
     this.layout = layoutSchedule([], dateKey());
     this.camera = null;
     this.lastReportedLevel = '';
@@ -68,6 +77,9 @@ export class ScheduleMap {
     this.flyFrame = 0;
     this.highlightId = '';
     this.highlightTimer = 0;
+    // Every DOM listener is registered with this signal so destroy() removes all of them.
+    this.listeners = new AbortController();
+    const { signal } = this.listeners;
 
     this.background = svg('svg', { class: 'map-background', 'aria-hidden': 'true' });
     this.connectors = svg('svg', { class: 'map-connections', 'aria-hidden': 'true' });
@@ -92,21 +104,21 @@ export class ScheduleMap {
 
     const zoomInBtn = panel.querySelector('#map-zoom-in');
     const zoomOutBtn = panel.querySelector('#map-zoom-out');
-    zoomInBtn?.addEventListener('click', () => this.zoomBy(1.55));
-    zoomOutBtn?.addEventListener('click', () => this.zoomBy(1 / 1.55));
+    zoomInBtn?.addEventListener('click', () => this.zoomBy(1.55), { signal });
+    zoomOutBtn?.addEventListener('click', () => this.zoomBy(1 / 1.55), { signal });
 
-    this.viewport.addEventListener('wheel', (event) => this.wheel(event), { passive: false });
-    this.viewport.addEventListener('pointerdown', (event) => this.pointerDown(event));
-    this.viewport.addEventListener('pointermove', (event) => this.pointerMove(event));
-    this.viewport.addEventListener('pointerup', (event) => this.pointerUp(event));
-    this.viewport.addEventListener('pointercancel', (event) => this.pointerUp(event, true));
+    this.viewport.addEventListener('wheel', (event) => this.wheel(event), { passive: false, signal });
+    this.viewport.addEventListener('pointerdown', (event) => this.pointerDown(event), { signal });
+    this.viewport.addEventListener('pointermove', (event) => this.pointerMove(event), { signal });
+    this.viewport.addEventListener('pointerup', (event) => this.pointerUp(event), { signal });
+    this.viewport.addEventListener('pointercancel', (event) => this.pointerUp(event, true), { signal });
     this.viewport.addEventListener('click', (event) => {
       const control = event.target.closest('button');
       if (!control) return;
       event.preventDefault();
       if (event.detail === 0) this.activate(control.dataset);
-    });
-    this.viewport.addEventListener('keydown', (event) => this.keyDown(event));
+    }, { signal });
+    this.viewport.addEventListener('keydown', (event) => this.keyDown(event), { signal });
 
     this.observer = new ResizeObserver(() => {
       if (!this.viewport.clientWidth || !this.viewport.clientHeight) return;
@@ -119,10 +131,46 @@ export class ScheduleMap {
   destroy() {
     this.cancelFly();
     if (this.frame) cancelAnimationFrame(this.frame);
+    this.frame = 0;
     clearTimeout(this.highlightTimer);
+    this.listeners.abort();
     this.observer?.disconnect();
+    this.observer = null;
+    this.pointers.clear();
     this.buttons.clear();
+    this.layoutCache.clear();
     this.viewport?.replaceChildren();
+  }
+
+  /**
+   * Layout only depends on entries, today, level and scale, so pure panning reuses
+   * the cached result instead of re-running the packing algorithm every frame.
+   */
+  getLayout(pxPerDay, level = getZoomLevel(pxPerDay), today = dateKey()) {
+    const key = `${this.entriesVersion}|${today}|${level}|${pxPerDay}`;
+    let layout = this.layoutCache.get(key);
+    if (!layout) {
+      layout = layoutSchedule(this.entries, today, { pxPerDay, level });
+      if (this.layoutCache.size > 6) this.layoutCache.delete(this.layoutCache.keys().next().value);
+      this.layoutCache.set(key, layout);
+    }
+    return layout;
+  }
+
+  /** Keeps the same relative vertical position (anchored at screen y) across zoom levels. */
+  scrollForScale(nextPx, anchorScreenY) {
+    if (!this.camera) return 0;
+    const prevLevel = this.currentLevel();
+    const nextLevel = getZoomLevel(nextPx);
+    if (prevLevel === nextLevel) return this.camera.scrollY;
+    const before = this.getLayout(this.camera.pxPerDay, prevLevel);
+    const after = this.getLayout(nextPx, nextLevel);
+    const sizeBefore = this.geometry(prevLevel);
+    const sizeAfter = this.geometry(nextLevel);
+    const localBefore = (anchorScreenY ?? sizeBefore.top + sizeBefore.contentHeight / 2) - sizeBefore.top;
+    const localAfter = (anchorScreenY ?? sizeAfter.top + sizeAfter.contentHeight / 2) - sizeAfter.top;
+    const ratio = before.height > 0 ? clamp((this.camera.scrollY + localBefore) / before.height, 0, 1) : 0;
+    return Math.max(0, ratio * after.height - localAfter);
   }
 
   geometry(level = this.currentLevel()) {
@@ -177,7 +225,11 @@ export class ScheduleMap {
   }
 
   update(entries) {
-    this.entries = entries;
+    if (entries !== this.entries) {
+      this.entries = entries;
+      this.entriesVersion += 1;
+      this.layoutCache.clear();
+    }
     if (!this.camera && this.viewport.clientWidth > 0) {
       this.camera = this.computeCrossYearTarget(dateKey());
     }
@@ -252,7 +304,7 @@ export class ScheduleMap {
     const halfSpan = size.contentWidth / (2 * (this.camera?.pxPerDay || targetPx));
     const todayVisible = this.camera && Math.abs(this.camera.day - todayDay) <= halfSpan;
     const anchorDay = todayVisible ? todayDay : (this.camera?.day ?? todayDay);
-    this.flyTo({ day: anchorDay, pxPerDay: targetPx, scrollY: 0 });
+    this.flyTo({ day: anchorDay, pxPerDay: targetPx, scrollY: this.scrollForScale(targetPx) });
   }
 
   goToday() {
@@ -284,8 +336,8 @@ export class ScheduleMap {
     const entry = this.entries.find((item) => item.id === id);
     if (!entry) return;
     if (!this.camera) this.resetCrossYearCamera(false);
-    const targetPx = Math.max(this.camera.pxPerDay, entry.isMilestone ? 42 : LEVEL_PRESET_PX.week);
-    const previewLayout = layoutSchedule(this.entries, dateKey(), { pxPerDay: targetPx });
+    const targetPx = Math.max(this.camera.pxPerDay, isMilestoneEntry(entry) ? 42 : LEVEL_PRESET_PX.week);
+    const previewLayout = this.getLayout(targetPx);
     const node = previewLayout.nodes.find((item) => item.entry.id === id);
     const size = this.geometry(getZoomLevel(targetPx));
     const scrollY = node ? Math.max(0, node.y - size.contentHeight * 0.32) : 0;
@@ -347,9 +399,11 @@ export class ScheduleMap {
     const anchorDay = this.camera.day + dxBefore / this.camera.pxPerDay;
     const dxAfter = point.x - sizeAfter.left - sizeAfter.contentWidth / 2;
 
+    const nextScrollY = this.scrollForScale(nextPx, point.y);
     this.camera.day = clamp(anchorDay - dxAfter / nextPx, MIN_DAY, MAX_DAY);
     this.camera.pxPerDay = nextPx;
-    if (prevLevel !== nextLevel) this.camera.scrollY = 0;
+    // Crossing a level keeps the relative vertical anchor instead of jumping to the top.
+    if (prevLevel !== nextLevel) this.camera.scrollY = nextScrollY;
     this.queueRender();
   }
 
@@ -592,7 +646,7 @@ export class ScheduleMap {
     if (size.contentWidth <= 0 || size.contentHeight <= 0) return;
 
     const today = dateKey();
-    this.layout = layoutSchedule(this.entries, today, { pxPerDay, level });
+    this.layout = this.getLayout(pxPerDay, level, today);
 
     if (level !== this.lastReportedLevel) {
       this.lastReportedLevel = level;
@@ -892,6 +946,7 @@ export class ScheduleMap {
       btn.append(
         element('span', 'capsule-dot'),
         element('span', 'capsule-title'),
+        element('span', 'map-owner-badge'),
       );
       return btn;
     }
@@ -901,6 +956,7 @@ export class ScheduleMap {
     topRow.append(
       element('span', 'map-node-icon'),
       element('span', 'map-node-title'),
+      element('span', 'map-owner-badge'),
       element('span', 'map-countdown-pill'),
     );
     const metaRow = element('span', 'map-node-time');
@@ -913,28 +969,45 @@ export class ScheduleMap {
   updateNodeButton(btn, node, { left, top, width, height, pxPerDay, today }) {
     const { entry } = node;
     const isHighlighted = this.highlightId === entry.id;
+    const foreign = isForeign(entry);
     btn.dataset.color = entry.color || 'purple';
     btn.dataset.category = entry.category;
-    btn.className = [
+    const nextClass = [
       'map-node',
       `mode-${node.displayMode}`,
       entry.kind,
       node.isMilestone ? 'is-milestone' : '',
       entry.done ? 'is-done' : '',
       node.parentId ? 'is-linked' : '',
+      foreign ? 'is-foreign' : '',
       isHighlighted ? 'is-highlighted' : '',
     ].filter(Boolean).join(' ');
+    if (btn.className !== nextClass) btn.className = nextClass;
 
-    btn.style.left = `${left}px`;
-    btn.style.top = `${top}px`;
+    btn.style.transform = `translate3d(${left}px, ${top}px, 0)`;
     btn.style.height = `${height}px`;
 
     const kindLabel = node.isMilestone
       ? '考试或比赛'
       : ({ event: '日程', task: entry.done ? '已完成待办' : '待办', notice: '仅知晓' }[entry.kind] || '日程');
-    const aria = `${entry.title}，${kindLabel}，${entry.date}`;
-    btn.setAttribute('aria-label', aria);
-    btn.title = `${entry.title} (${entry.date})`;
+    const ownerNote = foreign && entry.ownerName ? `，${entry.ownerName}` : '';
+    const aria = `${entry.title}，${kindLabel}，${entry.date}${ownerNote}`;
+    if (btn.getAttribute('aria-label') !== aria) btn.setAttribute('aria-label', aria);
+    const titleTip = foreign && entry.ownerName
+      ? `${entry.title} (${entry.date} · ${entry.ownerName})`
+      : `${entry.title} (${entry.date})`;
+    if (btn.title !== titleTip) btn.title = titleTip;
+
+    const ownerBadge = btn.querySelector('.map-owner-badge');
+    if (ownerBadge) {
+      if (foreign) {
+        const initial = entry.ownerAvatar || (entry.ownerName ? entry.ownerName.slice(0, 1) : '友');
+        setText(ownerBadge, initial);
+        ownerBadge.hidden = false;
+      } else {
+        ownerBadge.hidden = true;
+      }
+    }
 
     if (node.displayMode === 'year-bar') {
       btn.style.width = `${width}px`;
@@ -942,14 +1015,14 @@ export class ScheduleMap {
       const side = btn.querySelector('.year-bar-side-label');
       const text = `${entry.title} ${node.shortDate}`;
       if (node.labelPlacement === 'inside') {
-        inline.textContent = text;
+        setText(inline, text);
         inline.hidden = false;
-        side.textContent = '';
+        setText(side, '');
         side.hidden = true;
       } else {
-        inline.textContent = '';
+        setText(inline, '');
         inline.hidden = true;
-        side.textContent = text;
+        setText(side, text);
         side.hidden = false;
       }
       return;
@@ -958,13 +1031,13 @@ export class ScheduleMap {
     btn.style.width = `${width}px`;
 
     if (node.displayMode === 'quarter-tag') {
-      btn.querySelector('.quarter-tag-title').textContent = entry.title;
-      btn.querySelector('.quarter-tag-meta').textContent = `${node.shortDate} ${node.countdown.shortLabel}`;
+      setText(btn.querySelector('.quarter-tag-title'), entry.title);
+      setText(btn.querySelector('.quarter-tag-meta'), `${node.shortDate} ${node.countdown.shortLabel}`);
       return;
     }
 
     if (node.displayMode === 'capsule') {
-      btn.querySelector('.capsule-title').textContent = entry.title;
+      setText(btn.querySelector('.capsule-title'), entry.title);
       return;
     }
 
@@ -981,12 +1054,12 @@ export class ScheduleMap {
       icon.dataset.iconKey = nextIconKey;
       icon.innerHTML = VECTOR_ICONS[nextIconKey];
     }
-    btn.querySelector('.map-node-title').textContent = entry.title;
+    setText(btn.querySelector('.map-node-title'), entry.title);
 
     const pill = btn.querySelector('.map-countdown-pill');
     if (node.isMilestone) {
       const cd = node.countdown || countdownInfo(entry.date, today);
-      pill.textContent = cd.shortLabel;
+      setText(pill, cd.shortLabel);
       pill.dataset.state = cd.state;
       pill.hidden = false;
     } else {
@@ -997,14 +1070,17 @@ export class ScheduleMap {
     if (node.displayMode === 'milestone-card' && pxPerDay < 85) {
       const subDone = (entry.subtasks || []).filter((s) => s.done).length;
       const subTotal = (entry.subtasks || []).length;
-      timeEl.textContent = subTotal
-        ? `${shortDateLabel(entry.date)} 备考 ${subDone}/${subTotal}`
-        : `${shortDateLabel(entry.date)}${entry.prepDays ? ` 提前${entry.prepDays}天` : ''}`;
+      setText(
+        timeEl,
+        subTotal
+          ? `${shortDateLabel(entry.date)} 清单 ${subDone}/${subTotal}`
+          : `${shortDateLabel(entry.date)}${entry.prepDays ? ` 提前${entry.prepDays}天` : ''}`,
+      );
     } else {
       const subDone = (entry.subtasks || []).filter((s) => s.done).length;
       const subTotal = (entry.subtasks || []).length;
       const baseTime = timeLabel(entry);
-      timeEl.textContent = subTotal ? `${baseTime} 清单 ${subDone}/${subTotal}` : baseTime;
+      setText(timeEl, subTotal ? `${baseTime} 清单 ${subDone}/${subTotal}` : baseTime);
     }
 
     const dur = btn.querySelector('.map-duration');

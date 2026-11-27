@@ -3,6 +3,7 @@ import {
   countdownInfo,
   dateFromDay,
   dayNumber,
+  displayInterval,
   entryInterval,
   isMilestoneEntry,
   shortDateLabel,
@@ -131,7 +132,8 @@ function layoutSwimlanes(entries, today, pxPerDay, level) {
   let y = 0;
 
   const makeSwimlaneNode = (entry, parentId = null) => {
-    const interval = entryInterval(entry);
+    // Untimed points get a minimum visible duration instead of a 1-minute sliver.
+    const interval = displayInterval(entry);
     const milestone = isMilestoneEntry(entry);
     const countdown = milestone ? countdownInfo(entry.date, today) : null;
     let displayMode = 'card';
@@ -157,7 +159,7 @@ function layoutSwimlanes(entries, today, pxPerDay, level) {
 
     const width = Math.max(minWidthPx, (interval.end - interval.start) * pxPerDay);
     const spanDays = width / pxPerDay;
-    const prepDays = milestone ? Math.max(0, Number(entry.prepDays) || 0) : 0;
+    const prepDays = milestone && !parentId ? Math.max(0, Number(entry.prepDays ?? 0)) : 0;
     const prepStartDay = prepDays > 0 ? interval.start - prepDays : interval.start;
 
     return {
@@ -199,7 +201,8 @@ function layoutSwimlanes(entries, today, pxPerDay, level) {
       return {
         root,
         nodes: all,
-        start: Math.min(...all.map((node) => node.day)),
+        // Preparation bands extend left of the card; they must reserve lane space too.
+        start: Math.min(...all.map((node) => Math.min(node.day, node.prepStartDay))),
         end: Math.max(...all.map((node) => node.day + node.spanDays)),
         height: childTracks.length
           ? root.height + gapPx + childTracks.length * (childRowHeight + gapPx) - gapPx
@@ -233,7 +236,7 @@ function layoutSwimlanes(entries, today, pxPerDay, level) {
         node.y += trackY[bundle.lane];
         nodes.push(node);
         if (node.parentId) links.push({ from: node.parentId, to: node.entry.id });
-        if (level === 'month' && node.isMilestone && node.prepDays > 0 && !node.parentId) {
+        if (node.isMilestone && node.prepDays > 0 && !node.parentId) {
           prepBands.push({
             entryId: node.entry.id,
             color: node.entry.color,
@@ -303,7 +306,8 @@ function layoutQuarter(entries, today, pxPerDay) {
     const spanDays = width / pxPerDay;
     const anchorDay = interval.start + 0.5;
     const tagStartDay = anchorDay - spanDays * 0.5;
-    const prepDays = Math.max(7, Number(entry.prepDays) || 30);
+    // ?? keeps an explicit 0 (no preparation) instead of falling back to 30 days.
+    const prepDays = Math.max(0, Number(entry.prepDays ?? 30));
     const prepStartDay = interval.start - prepDays;
     const prepEndDay = Math.max(interval.end, interval.start + 1);
 
@@ -392,7 +396,7 @@ function layoutYear(entries, today, pxPerDay) {
   const prepared = milestones.map((entry) => {
     const interval = entryInterval(entry);
     const targetDay = Math.max(interval.start + 0.5, interval.end - 0.5);
-    const prepDays = Math.max(14, Number(entry.prepDays) || 30);
+    const prepDays = Math.max(0, Number(entry.prepDays ?? 30));
     const durationDays = Math.max(0, interval.end - interval.start - 1);
     const barWidthPx = Math.max(minBarPx, (prepDays + durationDays) * pxPerDay);
     const barSpanDays = barWidthPx / pxPerDay;

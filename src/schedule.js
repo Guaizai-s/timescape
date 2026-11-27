@@ -49,8 +49,11 @@ export function shortDateLabel(key, referenceYear = '') {
   return `${m}/${d}`;
 }
 
+export const ENTRY_KINDS = ['event', 'task', 'notice'];
+
+// Milestones are events flagged with isMilestone; the legacy kind 'milestone' is migrated on load.
 export function isMilestoneEntry(entry) {
-  return Boolean(entry && (entry.kind === 'milestone' || entry.isMilestone));
+  return Boolean(entry && entry.kind === 'event' && entry.isMilestone === true);
 }
 
 export function defaultPrepDays(title = '') {
@@ -90,14 +93,23 @@ const minuteOf = (time) => {
 export function entryInterval(entry) {
   const first = dayNumber(entry.date);
   const last = dayNumber(entry.endDate || entry.date);
-  if (entry.allDay || entry.kind === 'notice' || !entry.start) return { start: first, end: last + 1 };
+  if (entry.allDay || !entry.start) return { start: first, end: last + 1 };
   const start = first + minuteOf(entry.start) / 1440;
   const end = entry.end ? last + minuteOf(entry.end) / 1440 : start + 1 / 1440;
   return { start, end };
 }
 
+// Timeline rendering interval: untimed points get a minimum visible duration so theyr
+// never collapse to a 1-minute sliver. Day membership still uses entryInterval.
+export const MIN_DISPLAY_MINUTES = 30;
+export function displayInterval(entry, minMinutes = MIN_DISPLAY_MINUTES) {
+  const span = entryInterval(entry);
+  const minimum = minMinutes / 1440;
+  return span.end - span.start < minimum ? { start: span.start, end: span.start + minimum } : span;
+}
+
 export function daySegment(entry, day) {
-  const allDay = entry.allDay || entry.kind === 'notice' || !entry.start;
+  const allDay = entry.allDay || !entry.start;
   return {
     allDay,
     start: allDay ? '' : entry.date < day ? '00:00' : entry.start,
@@ -109,7 +121,7 @@ export function daySegment(entry, day) {
 
 export function timeLabel(entry) {
   const endDate = entry.endDate || entry.date;
-  const allDay = entry.allDay || entry.kind === 'notice' || !entry.start;
+  const allDay = entry.allDay || !entry.start;
   if (endDate !== entry.date) {
     return allDay
       ? `${displayDate(entry.date)}–${displayDate(endDate)}，全天`
@@ -200,8 +212,9 @@ function inferCategory(title, isMilestone) {
 
 export function parseQuickEntry(input, baseDate = dateKey(), selectedDate = baseDate) {
   let text = input.normalize('NFKC').trim();
-  const kindPrefix = /^(仅知晓|知晓|待办|里程碑)[：:\s]*/.exec(text);
-  if (kindPrefix) text = text.slice(kindPrefix[0].length);
+  const prefixMatch = /^(?:(仅知晓|知晓|待办|里程碑)[：:\s]*|(备忘|日程)[：:\s]+)/.exec(text);
+  const kindWord = prefixMatch ? prefixMatch[1] || prefixMatch[2] : '';
+  if (prefixMatch) text = text.slice(prefixMatch[0].length);
   const datePrefix = readDate(text, baseDate);
   let date = datePrefix ? datePrefix.date : selectedDate;
   let warning = date ? '' : '这一天不存在，请重新选择日期。';
@@ -244,16 +257,14 @@ export function parseQuickEntry(input, baseDate = dateKey(), selectedDate = base
   }
   if (date && endDate && endDate < date) warning ||= '结束日期早于开始日期，请检查。';
   const cleanTitle = text.replace(/^[,，:：、\s]+/, '');
-  const matchedMilestone = kindPrefix?.[1] === '里程碑' || (!kindPrefix && MILESTONE_PATTERN.test(cleanTitle));
-  const kind = kindPrefix
-    ? (kindPrefix[1] === '待办' ? 'task' : kindPrefix[1] === '里程碑' ? 'milestone' : 'notice')
-    : matchedMilestone
-      ? 'milestone'
-      : first || hasDateRange || explicitAllDay
-        ? 'event'
-        : 'task';
-  const isMilestone = kind === 'milestone';
-  const allDay = kind === 'notice' || !first;
+  const isMilestone = kindWord === '里程碑' || (!kindWord && MILESTONE_PATTERN.test(cleanTitle));
+  const kind = kindWord
+    ? (kindWord === '待办' ? 'task' : kindWord === '里程碑' || kindWord === '日程' ? 'event' : 'notice')
+    : isMilestone || first || hasDateRange || explicitAllDay
+      ? 'event'
+      : 'task';
+  // "仅知晓" keeps an optional time point; only entries without a clock time are all-day.
+  const allDay = !first;
   const category = inferCategory(cleanTitle, isMilestone);
   const prepDays = isMilestone ? defaultPrepDays(cleanTitle) : 0;
   const color = defaultColorForEntry({ title: cleanTitle, kind, isMilestone, category });
@@ -283,8 +294,8 @@ export function exampleEntries(today) {
   const mcmDate = pickFuture(`${nextYear}-09-10`, 285);
   const kaoyanDate = pickFuture(`${nextYear}-12-20`, 380);
   return [
-    { ...base, id: 'demo-library', title: '图书馆自习', date: today, kind: 'event', category: '备考', color: 'purple', start: '09:00', end: '10:30' },
-    { ...base, id: 'demo-class', title: '高等数学研讨课', date: today, kind: 'event', category: '课程', color: 'blue', start: '15:10', end: '16:40' },
+    { ...base, id: 'demo-library', title: '图书馆自习', date: today, kind: 'event', category: '备考', color: 'purple', start: '09:00', end: '10:30', location: '图书馆三楼' },
+    { ...base, id: 'demo-class', title: '高等数学研讨课', date: today, kind: 'event', category: '课程', color: 'blue', start: '15:10', end: '16:40', location: '教学楼 A302' },
     { ...base, id: 'demo-group', title: '小组课题讨论', date: today, kind: 'event', category: '课程', color: 'cyan', start: '15:30', end: '16:00' },
     { ...base, id: 'demo-words', title: '背高频核心词 80 个', date: today, kind: 'task', category: '备考', color: 'yellow', linkId: 'demo-exam' },
     { ...base, id: 'demo-notes', title: '整理课堂笔记与错题', date: today, kind: 'task', category: '课程', color: 'green' },
@@ -294,7 +305,7 @@ export function exampleEntries(today) {
       id: 'demo-exam',
       title: '四级模考冲刺',
       date: addDays(today, 12),
-      kind: 'milestone',
+      kind: 'event',
       isMilestone: true,
       category: '备考',
       color: 'purple',
@@ -313,7 +324,7 @@ export function exampleEntries(today) {
       date: addDays(today, 48),
       endDate: addDays(today, 52),
       allDay: true,
-      kind: 'milestone',
+      kind: 'event',
       isMilestone: true,
       category: '课程',
       color: 'blue',
@@ -329,7 +340,7 @@ export function exampleEntries(today) {
       title: '蓝桥杯省赛',
       date: lanqiaoDate,
       allDay: true,
-      kind: 'milestone',
+      kind: 'event',
       isMilestone: true,
       category: '备考',
       color: 'indigo',
@@ -344,7 +355,7 @@ export function exampleEntries(today) {
       id: 'demo-cet6',
       title: '大学英语六级考试',
       date: cet6Date,
-      kind: 'milestone',
+      kind: 'event',
       isMilestone: true,
       category: '备考',
       color: 'pink',
@@ -363,7 +374,7 @@ export function exampleEntries(today) {
       date: mcmDate,
       endDate: addDays(mcmDate, 2),
       allDay: true,
-      kind: 'milestone',
+      kind: 'event',
       isMilestone: true,
       category: '备考',
       color: 'cyan',
@@ -380,7 +391,7 @@ export function exampleEntries(today) {
       date: kaoyanDate,
       endDate: addDays(kaoyanDate, 1),
       allDay: true,
-      kind: 'milestone',
+      kind: 'event',
       isMilestone: true,
       category: '备考',
       color: 'orange',
