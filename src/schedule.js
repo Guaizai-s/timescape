@@ -1,4 +1,11 @@
-export const categories = ['课程', '备考', '校园', '生活'];
+export const categories = ['备考', '课程', '校园', '生活'];
+export const PASTEL_COLORS = ['purple', 'blue', 'pink', 'yellow', 'green', 'orange', 'cyan', 'indigo', 'white'];
+export const CATEGORY_COLORS = {
+  '备考': 'purple',
+  '课程': 'blue',
+  '校园': 'orange',
+  '生活': 'green',
+};
 export const weekdays = '日一二三四五六';
 export const DAY_MS = 86_400_000;
 const pad = (number) => String(number).padStart(2, '0');
@@ -26,10 +33,51 @@ export const dateFromDay = (day) => new Date(Math.floor(day) * DAY_MS).toISOStri
 export const addDays = (key, amount) => dateFromDay(dayNumber(key) + amount);
 export const startOfWeek = (key) => addDays(key, -((civilDate(key).getUTCDay() + 6) % 7));
 
-export function displayDate(key, withWeekday = false) {
+export function displayDate(key, withWeekday = false, referenceYear = '') {
   const value = civilDate(key);
-  const label = `${value.getUTCMonth() + 1}月${value.getUTCDate()}日`;
-  return withWeekday ? `${label} · 星期${weekdays[value.getUTCDay()]}` : label;
+  const year = String(value.getUTCFullYear()).padStart(4, '0');
+  const prefix = referenceYear && referenceYear !== year ? `${year}年` : '';
+  const label = `${prefix}${value.getUTCMonth() + 1}月${value.getUTCDate()}日`;
+  return withWeekday ? `${label} 星期${weekdays[value.getUTCDay()]}` : label;
+}
+
+export function shortDateLabel(key, referenceYear = '') {
+  const [year, month, day] = String(key).split('-');
+  const m = Number(month);
+  const d = Number(day);
+  if (referenceYear && year !== referenceYear) return `${year.slice(2)}/${m}/${d}`;
+  return `${m}/${d}`;
+}
+
+export function isMilestoneEntry(entry) {
+  return Boolean(entry && (entry.kind === 'milestone' || entry.isMilestone));
+}
+
+export function defaultPrepDays(title = '') {
+  if (/(考研|国赛|全国|雅思|托福|公考|法考)/i.test(title)) return 60;
+  if (/(省赛|比赛|竞赛|六级|四级|cet-?[46]|教资|蓝桥|建模)/i.test(title)) return 45;
+  return 30;
+}
+
+export function defaultColorForEntry(entry = {}) {
+  if (PASTEL_COLORS.includes(entry.color)) return entry.color;
+  if (isMilestoneEntry(entry)) {
+    if (/(考研|决赛|国赛)/.test(entry.title || '')) return 'pink';
+    if (/(蓝桥|建模|编程|算法)/.test(entry.title || '')) return 'indigo';
+    if (/(四级|六级|英语|雅思|托福)/i.test(entry.title || '')) return 'purple';
+  }
+  return CATEGORY_COLORS[entry.category] || 'blue';
+}
+
+export function countdownInfo(targetDate, todayKey = dateKey()) {
+  if (!isDateKey(targetDate) || !isDateKey(todayKey)) {
+    return { days: 0, label: '', shortLabel: '', state: 'upcoming' };
+  }
+  const days = Math.round(dayNumber(targetDate) - dayNumber(todayKey));
+  if (days === 0) return { days: 0, label: '今天', shortLabel: '今天', state: 'today' };
+  if (days > 0) return { days, label: `还有 ${days} 天`, shortLabel: `${days}天`, state: 'upcoming' };
+  const passed = Math.abs(days);
+  return { days, label: `已过 ${passed} 天`, shortLabel: `已过${passed}天`, state: 'past' };
 }
 
 const minuteOf = (time) => {
@@ -98,33 +146,61 @@ function readClock(text, inheritedPeriod = '') {
 }
 const clockLabel = ({ hour, minute }) => `${pad(hour)}:${pad(minute)}`;
 
+const YEAR_OFFSETS = { 去年: -1, 今年: 0, 本年: 0, 明年: 1, 次年: 1, 后年: 2, 大后年: 3 };
+
 function readDate(text, baseDate) {
-  const relative = /^(今天|明天|后天|昨天|今晚|明晚|今早|明早)/.exec(text);
+  const relative = /^(今天|明天|后天|大后天|昨天|今晚|明晚|今早|明早)/.exec(text);
   const week = /^(下周|本周|这周|周|下星期|星期)([一二三四五六日天])/.exec(text);
-  const calendar = /^(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]/.exec(text);
-  const iso = /^(\d{4})-(\d{2})-(\d{2})(?!\d)/.exec(text);
-  const matched = relative || week || calendar || iso;
+  const yearRelativeCalendar = /^(去年|今年|本年|明年|次年|后年|大后年)\s*(\d{1,2}|[一二三四五六七八九十]{1,3})月(\d{1,2}|[一二三四五六七八九十]{1,3})[日号]?/.exec(text);
+  const calendar = /^(?:(\d{4})\s*年\s*)?(\d{1,2}|[一二三四五六七八九十]{1,3})月(\d{1,2}|[一二三四五六七八九十]{1,3})[日号]/.exec(text);
+  const iso = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)/.exec(text);
+  const matched = relative || week || yearRelativeCalendar || calendar || iso;
   if (!matched) return null;
   let date = baseDate;
   let period = '';
+  let implicitYear = false;
   if (relative) {
-    const offsets = { 今天: 0, 明天: 1, 后天: 2, 昨天: -1, 今晚: 0, 明晚: 1, 今早: 0, 明早: 1 };
+    const offsets = { 今天: 0, 明天: 1, 后天: 2, 大后天: 3, 昨天: -1, 今晚: 0, 明晚: 1, 今早: 0, 明早: 1 };
     date = addDays(baseDate, offsets[relative[1]]);
     period = relative[1].endsWith('晚') ? '晚上' : relative[1].endsWith('早') ? '早上' : '';
   } else if (week) {
     const day = week[2] === '天' ? 6 : (weekdays.indexOf(week[2]) + 6) % 7;
     date = addDays(startOfWeek(baseDate), day + (week[1].startsWith('下') ? 7 : 0));
     if (['周', '星期'].includes(week[1]) && date < baseDate) date = addDays(date, 7);
+  } else if (yearRelativeCalendar) {
+    const year = String(Number(baseDate.slice(0, 4)) + YEAR_OFFSETS[yearRelativeCalendar[1]]).padStart(4, '0');
+    const month = chineseNumber(yearRelativeCalendar[2]);
+    const day = chineseNumber(yearRelativeCalendar[3]);
+    date = `${year}-${pad(month)}-${pad(day)}`;
+  } else if (calendar) {
+    const year = calendar[1] || baseDate.slice(0, 4);
+    const month = chineseNumber(calendar[2]);
+    const day = chineseNumber(calendar[3]);
+    date = `${year}-${pad(month)}-${pad(day)}`;
+    implicitYear = !calendar[1];
   } else {
-    const [, year = baseDate.slice(0, 4), month, day] = calendar || iso;
+    const [, year, month, day] = iso;
     date = `${year}-${pad(Number(month))}-${pad(Number(day))}`;
   }
-  return { date: isDateKey(date) ? date : '', length: matched[0].length, period, implicitYear: Boolean(calendar && !calendar[1]) };
+  return { date: isDateKey(date) ? date : '', length: matched[0].length, period, implicitYear };
+}
+
+const MILESTONE_PATTERN = /(比赛|竞赛|考试|考研|六级|四级|省赛|国赛|答辩|初赛|复赛|决赛|期末|大考|雅思|托福|教资|公考|法考|挑战杯|互联网\+|蓝桥杯|建模|\bddl\b|ddl|cet-?[46])/i;
+
+function inferCategory(title, isMilestone) {
+  if (isMilestone) {
+    if (/(答辩|期末|论文|课程设计)/.test(title)) return '课程';
+    return '备考';
+  }
+  if (/(背单词|自习|复习|刷题|真题|模考|备考|图书馆)/.test(title)) return '备考';
+  if (/(上课|课程|实验|讲座|作业|论文|小组讨论|课堂|笔记|早八|研讨)/.test(title)) return '课程';
+  if (/(校运会|社团|校园|志愿|班会|迎新|球赛|演出|活动)/.test(title)) return '校园';
+  return '生活';
 }
 
 export function parseQuickEntry(input, baseDate = dateKey(), selectedDate = baseDate) {
   let text = input.normalize('NFKC').trim();
-  const kindPrefix = /^(仅知晓|知晓|待办)[：:\s]*/.exec(text);
+  const kindPrefix = /^(仅知晓|知晓|待办|里程碑)[：:\s]*/.exec(text);
   if (kindPrefix) text = text.slice(kindPrefix[0].length);
   const datePrefix = readDate(text, baseDate);
   let date = datePrefix ? datePrefix.date : selectedDate;
@@ -140,7 +216,7 @@ export function parseQuickEntry(input, baseDate = dateKey(), selectedDate = base
   const separator = /^(?:到|至|[-~—–])\s*/.exec(text);
   if (separator) {
     let tail = text.slice(separator[0].length);
-    const relativeEnd = /^(?:今天|明天|后天|昨天|今晚|明晚|今早|明早|下周|本周|这周|周|下星期|星期)/.test(tail);
+    const relativeEnd = /^(?:今天|明天|后天|大后天|昨天|今晚|明晚|今早|明早|下周|本周|这周|周|下星期|星期|去年|今年|本年|明年|次年|后年|大后年)/.test(tail);
     const secondDate = readDate(tail, relativeEnd ? baseDate : date || baseDate);
     if (secondDate) {
       hasDateRange = true;
@@ -167,23 +243,152 @@ export function parseQuickEntry(input, baseDate = dateKey(), selectedDate = base
     warning ||= '没识别出具体时间，可以在下方补填。';
   }
   if (date && endDate && endDate < date) warning ||= '结束日期早于开始日期，请检查。';
-  const kind = kindPrefix ? (kindPrefix[1] === '待办' ? 'task' : 'notice') : first || hasDateRange || explicitAllDay ? 'event' : 'task';
+  const cleanTitle = text.replace(/^[,，:：、\s]+/, '');
+  const matchedMilestone = kindPrefix?.[1] === '里程碑' || (!kindPrefix && MILESTONE_PATTERN.test(cleanTitle));
+  const kind = kindPrefix
+    ? (kindPrefix[1] === '待办' ? 'task' : kindPrefix[1] === '里程碑' ? 'milestone' : 'notice')
+    : matchedMilestone
+      ? 'milestone'
+      : first || hasDateRange || explicitAllDay
+        ? 'event'
+        : 'task';
+  const isMilestone = kind === 'milestone';
   const allDay = kind === 'notice' || !first;
+  const category = inferCategory(cleanTitle, isMilestone);
+  const prepDays = isMilestone ? defaultPrepDays(cleanTitle) : 0;
+  const color = defaultColorForEntry({ title: cleanTitle, kind, isMilestone, category });
   return {
-    title: text.replace(/^[,，:：、\s]+/, ''), date, endDate, kind, allDay,
-    start: allDay ? '' : clockLabel(first), end: allDay ? '' : end, warning,
+    title: cleanTitle,
+    date,
+    endDate,
+    kind,
+    isMilestone,
+    category,
+    color,
+    prepDays,
+    allDay,
+    start: allDay ? '' : clockLabel(first),
+    end: allDay ? '' : end,
+    warning,
   };
 }
 
 export function exampleEntries(today) {
-  const base = { demo: true, done: false, start: '', end: '', linkId: '' };
+  const base = { demo: true, done: false, start: '', end: '', linkId: '', prepDays: 0, subtasks: [] };
+  const currentYear = Number(today.slice(0, 4));
+  const nextYear = currentYear + 1;
+  const pickFuture = (candidate, fallbackOffset) => (isDateKey(candidate) && candidate > addDays(today, 14) ? candidate : addDays(today, fallbackOffset));
+  const lanqiaoDate = pickFuture(`${nextYear}-04-12`, 140);
+  const cet6Date = pickFuture(`${nextYear}-06-14`, 200);
+  const mcmDate = pickFuture(`${nextYear}-09-10`, 285);
+  const kaoyanDate = pickFuture(`${nextYear}-12-20`, 380);
   return [
-    { ...base, id: 'demo-library', title: '图书馆自习', date: today, kind: 'event', category: '备考', start: '09:00', end: '10:30' },
-    { ...base, id: 'demo-class', title: '上课', date: today, kind: 'event', category: '课程', start: '15:10', end: '16:40' },
-    { ...base, id: 'demo-group', title: '小组讨论', date: today, kind: 'event', category: '课程', start: '15:30', end: '16:00' },
-    { ...base, id: 'demo-words', title: '背单词', date: today, kind: 'task', category: '备考', linkId: 'demo-exam' },
-    { ...base, id: 'demo-notes', title: '整理课堂笔记', date: today, kind: 'task', category: '课程' },
-    { ...base, id: 'demo-games', title: '校运会', date: today, endDate: addDays(today, 2), allDay: true, kind: 'notice', category: '校园' },
-    { ...base, id: 'demo-exam', title: '四级考试', date: addDays(today, 2), kind: 'event', category: '备考', start: '09:00', end: '11:20' },
+    { ...base, id: 'demo-library', title: '图书馆自习', date: today, kind: 'event', category: '备考', color: 'purple', start: '09:00', end: '10:30' },
+    { ...base, id: 'demo-class', title: '高等数学研讨课', date: today, kind: 'event', category: '课程', color: 'blue', start: '15:10', end: '16:40' },
+    { ...base, id: 'demo-group', title: '小组课题讨论', date: today, kind: 'event', category: '课程', color: 'cyan', start: '15:30', end: '16:00' },
+    { ...base, id: 'demo-words', title: '背高频核心词 80 个', date: today, kind: 'task', category: '备考', color: 'yellow', linkId: 'demo-exam' },
+    { ...base, id: 'demo-notes', title: '整理课堂笔记与错题', date: today, kind: 'task', category: '课程', color: 'green' },
+    { ...base, id: 'demo-games', title: '校园文化艺术节', date: today, endDate: addDays(today, 2), allDay: true, kind: 'notice', category: '校园', color: 'orange' },
+    {
+      ...base,
+      id: 'demo-exam',
+      title: '四级模考冲刺',
+      date: addDays(today, 12),
+      kind: 'milestone',
+      isMilestone: true,
+      category: '备考',
+      color: 'purple',
+      prepDays: 21,
+      start: '09:00',
+      end: '11:20',
+      subtasks: [
+        { id: 'cet4-1', text: '完成近 3 年听力真题精听', done: true },
+        { id: 'cet4-2', text: '限时演练作文与段落翻译', done: false },
+      ],
+    },
+    {
+      ...base,
+      id: 'demo-final',
+      title: '期末考试周',
+      date: addDays(today, 48),
+      endDate: addDays(today, 52),
+      allDay: true,
+      kind: 'milestone',
+      isMilestone: true,
+      category: '课程',
+      color: 'blue',
+      prepDays: 30,
+      subtasks: [
+        { id: 'fin-1', text: '梳理高数与线代核心题型', done: true },
+        { id: 'fin-2', text: '完成专业课往年卷自测', done: false },
+      ],
+    },
+    {
+      ...base,
+      id: 'demo-lanqiao',
+      title: '蓝桥杯省赛',
+      date: lanqiaoDate,
+      allDay: true,
+      kind: 'milestone',
+      isMilestone: true,
+      category: '备考',
+      color: 'indigo',
+      prepDays: 45,
+      subtasks: [
+        { id: 'lq-1', text: '动态规划与图论专题训练', done: false },
+        { id: 'lq-2', text: '省赛模拟赛 3 场', done: false },
+      ],
+    },
+    {
+      ...base,
+      id: 'demo-cet6',
+      title: '大学英语六级考试',
+      date: cet6Date,
+      kind: 'milestone',
+      isMilestone: true,
+      category: '备考',
+      color: 'pink',
+      prepDays: 45,
+      start: '15:00',
+      end: '17:25',
+      subtasks: [
+        { id: 'cet6-1', text: '刷完 10 套六级阅读真题', done: false },
+        { id: 'cet6-2', text: '整理高频学术写作模板', done: false },
+      ],
+    },
+    {
+      ...base,
+      id: 'demo-mcm',
+      title: '全国大学生数学建模国赛',
+      date: mcmDate,
+      endDate: addDays(mcmDate, 2),
+      allDay: true,
+      kind: 'milestone',
+      isMilestone: true,
+      category: '备考',
+      color: 'cyan',
+      prepDays: 60,
+      subtasks: [
+        { id: 'mcm-1', text: '组队分工（建模/编程/论文）', done: true },
+        { id: 'mcm-2', text: '暑期美赛与国赛真题集训', done: false },
+      ],
+    },
+    {
+      ...base,
+      id: 'demo-kaoyan',
+      title: '年度大考 / 考研初试',
+      date: kaoyanDate,
+      endDate: addDays(kaoyanDate, 1),
+      allDay: true,
+      kind: 'milestone',
+      isMilestone: true,
+      category: '备考',
+      color: 'orange',
+      prepDays: 90,
+      subtasks: [
+        { id: 'ky-1', text: '一轮基础知识点全覆盖', done: false },
+        { id: 'ky-2', text: '二轮真题套卷与政治背诵', done: false },
+      ],
+    },
   ];
 }

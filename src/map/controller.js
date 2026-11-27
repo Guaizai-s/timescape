@@ -1,12 +1,41 @@
-import { dateFromDay, dateKey, dayNumber, isDateKey, startOfWeek, timeLabel } from '../schedule.js';
-import { DAY_WIDTH, layoutSchedule } from './layout.js';
+import {
+  countdownInfo,
+  dateFromDay,
+  dateKey,
+  dayNumber,
+  isDateKey,
+  shortDateLabel,
+  startOfWeek,
+  timeLabel,
+  weekdays,
+} from '../schedule.js';
+import {
+  DAY_WIDTH,
+  getYearOverviewPxPerDay,
+  getZoomLevel,
+  layoutSchedule,
+} from './layout.js';
 
-const MIN_SCALE = .0000001;
-const MAX_SCALE = 4;
+const MIN_PX_PER_DAY = 0.45;
+const MAX_PX_PER_DAY = 320;
 const MIN_DAY = dayNumber('0001-01-01');
 const MAX_DAY = dayNumber('9999-12-31');
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const svgNS = 'http://www.w3.org/2000/svg';
+
+const LEVEL_PRESET_PX = {
+  week: 112,
+  month: 38,
+  quarter: 12,
+};
+
+const VECTOR_ICONS = {
+  milestone: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" x2="4" y1="22" y2="15"/></svg>',
+  notice: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>',
+  taskDone: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>',
+  taskTodo: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>',
+  event: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/></svg>',
+};
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -14,6 +43,7 @@ function element(tag, className, text) {
   if (text !== undefined) node.textContent = text;
   return node;
 }
+
 function svg(tag, attributes = {}) {
   const node = document.createElementNS(svgNS, tag);
   for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
@@ -21,34 +51,50 @@ function svg(tag, attributes = {}) {
 }
 
 export class ScheduleMap {
-  constructor(panel, { onOpenEntry, onSelectDate, onDateChange }) {
+  constructor(panel, { onOpenEntry, onSelectDate, onDateChange, onLevelChange } = {}) {
     this.panel = panel;
     this.viewport = panel.querySelector('#schedule-map');
-    this.onOpenEntry = onOpenEntry;
-    this.onSelectDate = onSelectDate;
-    this.onDateChange = onDateChange;
+    this.onOpenEntry = onOpenEntry || (() => {});
+    this.onSelectDate = onSelectDate || (() => {});
+    this.onDateChange = onDateChange || (() => {});
+    this.onLevelChange = onLevelChange || (() => {});
+    this.entries = [];
     this.layout = layoutSchedule([], dateKey());
     this.camera = null;
-    this.fitted = true;
+    this.lastReportedLevel = '';
     this.pointers = new Map();
     this.buttons = new Map();
     this.frame = 0;
+    this.flyFrame = 0;
+    this.highlightId = '';
+    this.highlightTimer = 0;
+
     this.background = svg('svg', { class: 'map-background', 'aria-hidden': 'true' });
     this.connectors = svg('svg', { class: 'map-connections', 'aria-hidden': 'true' });
     this.nodeLayer = element('div', 'map-nodes');
     this.labels = element('div', 'map-group-labels');
     this.axis = element('div', 'map-axis');
-    this.axis.setAttribute('aria-label', '日期刻度');
-    this.viewport.append(this.background, this.connectors, this.nodeLayer, this.labels, this.axis);
-    this.zoomSlider = panel.querySelector('#map-zoom');
-    this.zoomSlider.addEventListener('input', () => this.zoomTo(.125 * 32 ** (Number(this.zoomSlider.value) / 100)));
-    panel.querySelector('#map-zoom-in').addEventListener('click', () => this.zoomBy(1.5));
-    panel.querySelector('#map-zoom-out').addEventListener('click', () => this.zoomBy(1 / 1.5));
-    panel.querySelector('#map-fit').addEventListener('click', () => this.fitAll());
-    panel.querySelector('#map-today').addEventListener('click', () => this.focusDate(dateKey()));
-    panel.querySelector('#map-date-picker').addEventListener('change', (event) => {
-      if (isDateKey(event.target.value)) this.focusDate(event.target.value);
-    });
+    this.axis.setAttribute('aria-label', '时间刻度尺');
+    this.heatStrip = element('div', 'map-heat-strip');
+    this.heatStrip.setAttribute('aria-label', '安排数量');
+    this.emptyHint = element('div', 'map-empty-hint');
+    this.emptyHint.hidden = true;
+
+    this.viewport.append(
+      this.background,
+      this.connectors,
+      this.nodeLayer,
+      this.heatStrip,
+      this.labels,
+      this.axis,
+      this.emptyHint,
+    );
+
+    const zoomInBtn = panel.querySelector('#map-zoom-in');
+    const zoomOutBtn = panel.querySelector('#map-zoom-out');
+    zoomInBtn?.addEventListener('click', () => this.zoomBy(1.55));
+    zoomOutBtn?.addEventListener('click', () => this.zoomBy(1 / 1.55));
+
     this.viewport.addEventListener('wheel', (event) => this.wheel(event), { passive: false });
     this.viewport.addEventListener('pointerdown', (event) => this.pointerDown(event));
     this.viewport.addEventListener('pointermove', (event) => this.pointerMove(event));
@@ -61,110 +107,257 @@ export class ScheduleMap {
       if (event.detail === 0) this.activate(control.dataset);
     });
     this.viewport.addEventListener('keydown', (event) => this.keyDown(event));
+
     this.observer = new ResizeObserver(() => {
-      if (this.fitted && this.viewport.clientWidth) this.fitAll();
+      if (!this.viewport.clientWidth || !this.viewport.clientHeight) return;
+      if (!this.camera) this.resetCrossYearCamera(false);
       else this.queueRender();
     });
     this.observer.observe(this.viewport);
   }
 
-  geometry() {
-    const width = this.viewport.clientWidth;
-    const height = this.viewport.clientHeight;
-    const left = width < 500 ? 50 : 64;
-    const top = 48;
-    return { width, height, left, top, contentWidth: width - left, contentHeight: height - top };
+  destroy() {
+    this.cancelFly();
+    if (this.frame) cancelAnimationFrame(this.frame);
+    clearTimeout(this.highlightTimer);
+    this.observer?.disconnect();
+    this.buttons.clear();
+    this.viewport?.replaceChildren();
   }
 
-  verticalScale(scale, size = this.geometry()) {
-    // A year-wide view should still distinguish themes and linked task rows.
-    // Keep a readable overview height, bounded by the complete layout's fit.
-    return Math.max(scale, Math.min(.65, size.contentHeight / this.layout.height * .92));
+  geometry(level = this.currentLevel()) {
+    const width = this.viewport.clientWidth;
+    const height = this.viewport.clientHeight;
+    const hasSwimlanes = level === 'week' || level === 'month';
+    const left = hasSwimlanes ? (width <= 480 ? 48 : 62) : 0;
+    const topSafe = 68; // Clears floating 48px glass topbar
+    const axisHeight = 38;
+    const top = topSafe + axisHeight;
+    const dockReserve = 92; // Clears floating bottom glass Dock
+    const heatHeight = level === 'quarter' || level === 'year' ? 44 : 0;
+    const bottom = dockReserve + heatHeight;
+    return {
+      width,
+      height,
+      left,
+      topSafe,
+      axisHeight,
+      top,
+      bottom,
+      heatHeight,
+      dockReserve,
+      contentWidth: Math.max(0, width - left),
+      contentHeight: Math.max(0, height - top - bottom),
+    };
+  }
+
+  currentLevel() {
+    return getZoomLevel(this.camera?.pxPerDay ?? getYearOverviewPxPerDay(this.viewport.clientWidth));
+  }
+
+  computeCrossYearTarget(today = dateKey()) {
+    const width = this.viewport.clientWidth || window.innerWidth || 1024;
+    const pxPerDay = getYearOverviewPxPerDay(width);
+    const todayDay = dayNumber(today);
+    const visibleDays = Math.max(120, width / pxPerDay);
+    // Anchor today slightly inside the left ~12% so user sees from recent weeks through end of next year
+    const centerDay = todayDay - visibleDays * 0.1 + visibleDays * 0.5;
+    return { day: centerDay, pxPerDay, scrollY: 0 };
+  }
+
+  resetCrossYearCamera(animate = false) {
+    const target = this.computeCrossYearTarget(dateKey());
+    if (animate && this.camera) {
+      this.flyTo(target);
+      return;
+    }
+    this.cancelFly();
+    this.camera = { ...target };
+    this.queueRender();
   }
 
   update(entries) {
     this.entries = entries;
-    this.layout = layoutSchedule(entries, dateKey());
-    if (!this.camera || this.fitted) this.fitAll();
-    else this.queueRender();
+    if (!this.camera && this.viewport.clientWidth > 0) {
+      this.camera = this.computeCrossYearTarget(dateKey());
+    }
+    this.queueRender();
   }
 
-  fitAll() {
-    const size = this.geometry();
-    if (size.contentWidth <= 0 || size.contentHeight <= 0) return;
-    this.camera = {
-      day: (this.layout.start + this.layout.end) / 2,
-      y: this.layout.height / 2,
-      scale: clamp(Math.min((size.contentWidth - 24) / ((this.layout.end - this.layout.start) * DAY_WIDTH), size.contentHeight / this.layout.height) * .92, MIN_SCALE, 1.4),
+  cancelFly() {
+    if (this.flyFrame) {
+      cancelAnimationFrame(this.flyFrame);
+      this.flyFrame = 0;
+    }
+  }
+
+  flyTo({ day, pxPerDay, scrollY }, duration = 250) {
+    if (!this.camera) {
+      this.camera = {
+        day: day ?? dayNumber(dateKey()) + 0.5,
+        pxPerDay: clamp(pxPerDay ?? LEVEL_PRESET_PX.month, MIN_PX_PER_DAY, MAX_PX_PER_DAY),
+        scrollY: scrollY ?? 0,
+      };
+      this.queueRender();
+      return;
+    }
+
+    const prefersReduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const targetDay = clamp(day ?? this.camera.day, MIN_DAY, MAX_DAY);
+    const targetPx = clamp(pxPerDay ?? this.camera.pxPerDay, MIN_PX_PER_DAY, MAX_PX_PER_DAY);
+    const targetScrollY = scrollY ?? this.camera.scrollY;
+
+    this.cancelFly();
+    if (prefersReduced || duration <= 0) {
+      this.camera.day = targetDay;
+      this.camera.pxPerDay = targetPx;
+      this.camera.scrollY = targetScrollY;
+      this.onDateChange(dateFromDay(Math.floor(targetDay)));
+      this.queueRender();
+      return;
+    }
+
+    const startDay = this.camera.day;
+    const startLogPx = Math.log(this.camera.pxPerDay);
+    const endLogPx = Math.log(targetPx);
+    const startScrollY = this.camera.scrollY;
+    const startTime = performance.now();
+
+    const step = (now) => {
+      const progress = clamp((now - startTime) / duration, 0, 1);
+      const eased = 1 - Math.pow(1 - progress, 3.2);
+      this.camera.day = startDay + (targetDay - startDay) * eased;
+      this.camera.pxPerDay = Math.exp(startLogPx + (endLogPx - startLogPx) * eased);
+      this.camera.scrollY = startScrollY + (targetScrollY - startScrollY) * eased;
+      this.render();
+      if (progress < 1) {
+        this.flyFrame = requestAnimationFrame(step);
+      } else {
+        this.flyFrame = 0;
+        this.onDateChange(dateFromDay(Math.floor(targetDay)));
+      }
     };
-    this.fitted = true;
-    this.queueRender();
+    this.flyFrame = requestAnimationFrame(step);
   }
 
-  focusDate(date) {
+  setPresetLevel(level) {
+    if (!this.camera) this.resetCrossYearCamera(false);
+    if (level === 'year') {
+      this.resetCrossYearCamera(true);
+      return;
+    }
+    const targetPx = LEVEL_PRESET_PX[level] || LEVEL_PRESET_PX.month;
+    const todayDay = dayNumber(dateKey()) + 0.5;
+    const size = this.geometry(this.currentLevel());
+    const halfSpan = size.contentWidth / (2 * (this.camera?.pxPerDay || targetPx));
+    const todayVisible = this.camera && Math.abs(this.camera.day - todayDay) <= halfSpan;
+    const anchorDay = todayVisible ? todayDay : (this.camera?.day ?? todayDay);
+    this.flyTo({ day: anchorDay, pxPerDay: targetPx, scrollY: 0 });
+  }
+
+  goToday() {
+    const today = dateKey();
+    if (!this.camera) {
+      this.resetCrossYearCamera(false);
+      return;
+    }
+    if (this.currentLevel() === 'year') {
+      this.resetCrossYearCamera(true);
+    } else {
+      this.flyTo({ day: dayNumber(today) + 0.5, pxPerDay: this.camera.pxPerDay, scrollY: 0 });
+    }
+    this.onDateChange(today);
+  }
+
+  focusDate(date, targetPxPerDay) {
     if (!isDateKey(date)) return;
-    if (!this.camera) this.fitAll();
-    if (!this.camera) return;
-    this.camera.day = dayNumber(date) + .5;
-    this.camera.scale = Math.max(this.camera.scale, .4);
-    this.fitted = false;
+    if (!this.camera) this.resetCrossYearCamera(false);
+    this.flyTo({
+      day: dayNumber(date) + 0.5,
+      pxPerDay: targetPxPerDay ?? Math.max(this.camera.pxPerDay, LEVEL_PRESET_PX.week),
+      scrollY: 0,
+    });
     this.onDateChange(date);
-    this.queueRender();
   }
 
-  focusEntry(id, open = false) {
-    const node = this.layout.nodes.find(({ entry }) => entry.id === id);
-    if (!node) return;
-    if (open) { this.onOpenEntry(node.entry); return; }
-    if (!this.camera) this.fitAll();
-    this.camera.day = node.day + Math.min(node.width / DAY_WIDTH, 2) / 2;
-    this.camera.y = node.y + node.height / 2;
-    this.camera.scale = Math.max(this.camera.scale, .95);
-    this.fitted = false;
-    this.queueRender();
+  focusEntry(id) {
+    const entry = this.entries.find((item) => item.id === id);
+    if (!entry) return;
+    if (!this.camera) this.resetCrossYearCamera(false);
+    const targetPx = Math.max(this.camera.pxPerDay, entry.isMilestone ? 42 : LEVEL_PRESET_PX.week);
+    const previewLayout = layoutSchedule(this.entries, dateKey(), { pxPerDay: targetPx });
+    const node = previewLayout.nodes.find((item) => item.entry.id === id);
+    const size = this.geometry(getZoomLevel(targetPx));
+    const scrollY = node ? Math.max(0, node.y - size.contentHeight * 0.32) : 0;
+
+    clearTimeout(this.highlightTimer);
+    this.highlightId = id;
+    this.highlightTimer = setTimeout(() => {
+      this.highlightId = '';
+      this.queueRender();
+    }, 1800);
+
+    this.flyTo({
+      day: dayNumber(entry.date) + 0.5,
+      pxPerDay: targetPx,
+      scrollY,
+    });
   }
 
   focusGroup(category) {
     const group = this.layout.groups.find((item) => item.category === category);
-    if (!group) return;
-    const size = this.geometry();
+    if (!group || !this.camera) return;
     const first = group.nodes.length ? Math.min(...group.nodes.map((node) => node.day)) : dayNumber(dateKey());
-    const last = group.nodes.length ? Math.max(...group.nodes.map((node) => node.day + node.width / DAY_WIDTH)) : first + 3;
-    this.camera = {
+    const last = group.nodes.length ? Math.max(...group.nodes.map((node) => node.day + node.spanDays)) : first + 5;
+    const size = this.geometry('week');
+    const targetPx = clamp((size.contentWidth - 48) / Math.max(2, last - first), 26, 150);
+    this.flyTo({
       day: (first + last) / 2,
-      y: group.y + group.height / 2,
-      scale: clamp(Math.min((size.contentWidth - 24) / ((last - first + .4) * DAY_WIDTH), size.contentHeight / (group.height + 32)) * .9, MIN_SCALE, 1.5),
-    };
-    this.fitted = false;
-    this.queueRender();
+      pxPerDay: targetPx,
+      scrollY: Math.max(0, group.y - 12),
+    });
   }
 
   zoomBy(factor, anchor) {
     if (!this.camera) return;
-    this.zoomTo(this.camera.scale * factor, anchor);
+    if (!anchor) {
+      this.flyTo({
+        day: this.camera.day,
+        pxPerDay: clamp(this.camera.pxPerDay * factor, MIN_PX_PER_DAY, MAX_PX_PER_DAY),
+      }, 240);
+      return;
+    }
+    this.zoomImmediate(this.camera.pxPerDay * factor, anchor);
   }
 
-  zoomTo(scale, anchor) {
+  zoomImmediate(nextPxPerDay, anchor) {
     if (!this.camera) return;
-    const size = this.geometry();
-    const point = anchor || { x: size.left + size.contentWidth / 2, y: size.top + size.contentHeight / 2 };
-    const dx = point.x - size.left - size.contentWidth / 2;
-    const dy = point.y - size.top - size.contentHeight / 2;
-    const next = clamp(scale, MIN_SCALE, MAX_SCALE);
-    const day = this.camera.day + dx / (DAY_WIDTH * this.camera.scale);
-    const y = this.camera.y + dy / this.verticalScale(this.camera.scale, size);
-    this.camera.day = day - dx / (DAY_WIDTH * next);
-    this.camera.y = y - dy / this.verticalScale(next, size);
-    this.camera.scale = next;
-    this.fitted = false;
+    this.cancelFly();
+    const prevLevel = this.currentLevel();
+    const sizeBefore = this.geometry(prevLevel);
+    const point = anchor || {
+      x: sizeBefore.left + sizeBefore.contentWidth / 2,
+      y: sizeBefore.top + sizeBefore.contentHeight / 2,
+    };
+    const nextPx = clamp(nextPxPerDay, MIN_PX_PER_DAY, MAX_PX_PER_DAY);
+    const nextLevel = getZoomLevel(nextPx);
+    const sizeAfter = this.geometry(nextLevel);
+
+    const dxBefore = point.x - sizeBefore.left - sizeBefore.contentWidth / 2;
+    const anchorDay = this.camera.day + dxBefore / this.camera.pxPerDay;
+    const dxAfter = point.x - sizeAfter.left - sizeAfter.contentWidth / 2;
+
+    this.camera.day = clamp(anchorDay - dxAfter / nextPx, MIN_DAY, MAX_DAY);
+    this.camera.pxPerDay = nextPx;
+    if (prevLevel !== nextLevel) this.camera.scrollY = 0;
     this.queueRender();
   }
 
   pan(dx, dy) {
     if (!this.camera) return;
-    this.camera.day -= dx / (DAY_WIDTH * this.camera.scale);
-    this.camera.y -= dy / this.verticalScale(this.camera.scale);
-    this.fitted = false;
+    this.cancelFly();
+    this.camera.day = clamp(this.camera.day - dx / this.camera.pxPerDay, MIN_DAY, MAX_DAY);
+    this.camera.scrollY = Math.max(0, this.camera.scrollY - dy);
     this.queueRender();
   }
 
@@ -176,20 +369,25 @@ export class ScheduleMap {
   wheel(event) {
     if (!this.camera) return;
     event.preventDefault();
-    const amount = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.viewport.clientHeight : 1);
-    if (event.shiftKey) this.pan(-(event.deltaX || amount), 0);
-    else this.zoomBy(Math.exp(-clamp(amount, -160, 160) * .003), this.point(event));
+    const modeScale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.viewport.clientHeight : 1;
+    const dx = event.deltaX * modeScale;
+    const dy = event.deltaY * modeScale;
+    if (event.shiftKey || (Math.abs(dx) > Math.abs(dy) * 1.2 && !event.ctrlKey)) {
+      this.pan(-(dx || dy), 0);
+      return;
+    }
+    this.zoomImmediate(this.camera.pxPerDay * Math.exp(-clamp(dy, -160, 160) * 0.0035), this.point(event));
   }
 
   pointerDown(event) {
-    if (event.button !== 0) return;
+    if (event.button !== 0 && event.pointerType === 'mouse') return;
     const point = this.point(event);
     this.pointers.set(event.pointerId, point);
     this.viewport.setPointerCapture(event.pointerId);
     if (this.pointers.size === 1) {
       this.origin = point;
       this.dragged = false;
-      this.pressed = event.target.closest('button')?.dataset;
+      this.pressed = event.target.closest('button')?.dataset || null;
     } else {
       this.dragged = true;
       this.pressed = null;
@@ -203,16 +401,18 @@ export class ScheduleMap {
     const before = [...this.pointers.values()];
     const current = this.point(event);
     this.pointers.set(event.pointerId, current);
+
     if (this.pointers.size >= 2) {
       const after = [...this.pointers.values()];
-      const distance = (points) => Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y);
-      const center = (points) => ({ x: (points[0].x + points[1].x) / 2, y: (points[0].y + points[1].y) / 2 });
+      const distance = (pts) => Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const center = (pts) => ({ x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 });
       const from = center(before);
       const to = center(after);
-      this.zoomBy(distance(after) / Math.max(1, distance(before)), from);
+      const ratio = distance(after) / Math.max(8, distance(before));
+      this.zoomImmediate(this.camera.pxPerDay * ratio, from);
       this.pan(to.x - from.x, to.y - from.y);
       this.dragged = true;
-    } else if (this.dragged || Math.hypot(current.x - this.origin.x, current.y - this.origin.y) > 5) {
+    } else if (this.dragged || Math.hypot(current.x - this.origin.x, current.y - this.origin.y) > 6) {
       this.pan(current.x - previous.x, current.y - previous.y);
       this.dragged = true;
     }
@@ -222,7 +422,9 @@ export class ScheduleMap {
   pointerUp(event, cancelled = false) {
     if (!this.pointers.has(event.pointerId)) return;
     this.pointers.delete(event.pointerId);
-    if (this.viewport.hasPointerCapture(event.pointerId)) this.viewport.releasePointerCapture(event.pointerId);
+    if (this.viewport.hasPointerCapture(event.pointerId)) {
+      this.viewport.releasePointerCapture(event.pointerId);
+    }
     if (!this.pointers.size) {
       this.viewport.classList.remove('is-panning');
       if (!cancelled && !this.dragged && this.pressed) this.activate(this.pressed);
@@ -234,183 +436,578 @@ export class ScheduleMap {
   }
 
   activate(data) {
-    this.viewport.focus({ preventScroll: true });
-    if (data.entryId) this.focusEntry(data.entryId, this.camera.scale >= .65);
-    else if (data.group) this.focusGroup(data.group);
-    else if (data.date) this.onSelectDate(data.date);
+    if (!data) return;
+    if (data.entryId) {
+      const entry = this.entries.find((item) => item.id === data.entryId);
+      if (entry) this.onOpenEntry(entry);
+    } else if (data.heatStart && data.heatEnd) {
+      const start = Number(data.heatStart);
+      const end = Number(data.heatEnd);
+      const targetPx = Number(data.targetPx) || LEVEL_PRESET_PX.week;
+      this.flyTo({ day: (start + end) / 2, pxPerDay: targetPx, scrollY: 0 });
+    } else if (data.group) {
+      this.focusGroup(data.group);
+    } else if (data.date) {
+      if (this.currentLevel() === 'week') {
+        this.onSelectDate(data.date);
+      } else {
+        this.focusDate(data.date, LEVEL_PRESET_PX.week);
+      }
+    }
   }
 
   keyDown(event) {
-    const moves = { ArrowLeft: [100, 0], ArrowRight: [-100, 0], ArrowUp: [0, 100], ArrowDown: [0, -100] };
+    const moves = {
+      ArrowLeft: [110, 0],
+      ArrowRight: [-110, 0],
+      ArrowUp: [0, 80],
+      ArrowDown: [0, -80],
+    };
     if (moves[event.key]) {
       event.preventDefault();
-      this.viewport.focus({ preventScroll: true });
       this.pan(...moves[event.key]);
     } else if (['+', '=', '-', '0', 'Home'].includes(event.key)) {
       event.preventDefault();
-      if (event.key === '0' || event.key === 'Home') this.fitAll();
+      if (event.key === '0' || event.key === 'Home') this.goToday();
       else this.zoomBy(event.key === '-' ? 1 / 1.5 : 1.5);
     }
   }
 
   queueRender() {
-    if (!this.frame) this.frame = requestAnimationFrame(() => { this.frame = 0; this.render(); });
+    if (!this.frame) {
+      this.frame = requestAnimationFrame(() => {
+        this.frame = 0;
+        this.render();
+      });
+    }
   }
 
-  ticks(first, last, pixelsPerDay) {
-    const result = [];
-    if (pixelsPerDay >= 28) {
-      const step = pixelsPerDay < 54 ? 2 : 1;
-      for (let day = Math.floor(first); day <= last && result.length < 300; day += step) result.push(day);
-    } else if (pixelsPerDay >= 8) {
-      for (let day = dayNumber(startOfWeek(dateFromDay(first))); day <= last && result.length < 300; day += 7) result.push(day);
-    } else {
-      const months = [1, 3, 6, 12, 24, 60, 120, 600, 1200].find((step) => step * 30 * pixelsPerDay >= 65) || 2400;
-      const firstDate = new Date(Math.floor(first) * 86400000);
-      let index = firstDate.getUTCFullYear() * 12 + firstDate.getUTCMonth();
-      index -= ((index % months) + months) % months;
-      for (let count = 0; count < 300; count++, index += months) {
-        const year = Math.floor(index / 12);
-        if (year < 1) continue;
-        if (year > 9999) break;
-        const day = dayNumber(`${String(year).padStart(4, '0')}-${String(index % 12 + 1).padStart(2, '0')}-01`);
-        if (day > last) break;
-        result.push(day);
+  buildTicks(first, last, pxPerDay, level) {
+    const ticks = [];
+    const todayStr = dateKey();
+
+    if (level === 'week') {
+      const step = pxPerDay < 105 ? 1 : 1;
+      for (let d = Math.floor(first); d <= Math.ceil(last) && ticks.length < 180; d += step) {
+        const date = dateFromDay(d);
+        const [, month, day] = date.split('-').map(Number);
+        const wd = weekdays[new Date(d * 86_400_000).getUTCDay()];
+        ticks.push({
+          day: d,
+          date,
+          label: `${month}/${day} 周${wd}`,
+          isMajor: day === 1,
+          isToday: date === todayStr,
+        });
       }
+      return ticks;
     }
-    return result;
+
+    if (level === 'month') {
+      const seenDays = new Set();
+      // Always include 1st of each month
+      const firstDate = new Date(Math.floor(first) * 86_400_000);
+      let ymIndex = firstDate.getUTCFullYear() * 12 + firstDate.getUTCMonth();
+      for (let c = 0; c < 48; c++, ymIndex++) {
+        const year = Math.floor(ymIndex / 12);
+        if (year < 1 || year > 9999) continue;
+        const month = (ymIndex % 12) + 1;
+        const date = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-01`;
+        const d = dayNumber(date);
+        if (d > last + 2) break;
+        if (d >= first - 2) {
+          seenDays.add(d);
+          ticks.push({
+            day: d,
+            date,
+            label: month === 1 ? `${year}年1月` : `${month}月`,
+            isMajor: true,
+            isYearStart: month === 1,
+            isToday: date === todayStr,
+          });
+        }
+      }
+      // Every Monday
+      for (let d = dayNumber(startOfWeek(dateFromDay(first))); d <= last && ticks.length < 220; d += 7) {
+        let clashes = false;
+        for (const majorDay of seenDays) {
+          if (Math.abs(d - majorDay) * pxPerDay < 44) {
+            clashes = true;
+            break;
+          }
+        }
+        if (clashes) continue;
+        const date = dateFromDay(d);
+        const [, month, day] = date.split('-').map(Number);
+        ticks.push({
+          day: d,
+          date,
+          label: `${month}/${day}`,
+          isMajor: false,
+          isToday: date === todayStr,
+        });
+      }
+      return ticks.sort((a, b) => a.day - b.day);
+    }
+
+    // Quarter & Year views: monthly or bi-monthly / quarterly ticks with New Year bolded
+    const minPxBetweenTicks = 48;
+    const monthStep = level === 'quarter'
+      ? 1
+      : [1, 2, 3, 6, 12].find((step) => step * 30.4 * pxPerDay >= minPxBetweenTicks) || 12;
+
+    const firstDate = new Date(Math.floor(first) * 86_400_000);
+    let ymIndex = firstDate.getUTCFullYear() * 12 + firstDate.getUTCMonth();
+    ymIndex -= ((ymIndex % monthStep) + monthStep) % monthStep;
+
+    for (let count = 0; count < 240; count++, ymIndex += monthStep) {
+      const year = Math.floor(ymIndex / 12);
+      if (year < 1) continue;
+      if (year > 9999) break;
+      const month = (ymIndex % 12) + 1;
+      const date = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-01`;
+      const d = dayNumber(date);
+      if (d > last + 5) break;
+      if (d < first - 32) continue;
+      const isYearStart = month === 1;
+      ticks.push({
+        day: d,
+        date,
+        label: isYearStart ? `${year}年` : `${month}月`,
+        subLabel: isYearStart && level === 'quarter' ? '1月' : '',
+        isMajor: isYearStart || level === 'quarter',
+        isYearStart,
+        isToday: false,
+      });
+    }
+    return ticks;
   }
 
   render() {
-    const size = this.geometry();
-    if (!this.camera || size.contentWidth <= 0 || size.contentHeight <= 0) return;
-    const camera = this.camera;
-    camera.day = clamp(camera.day, MIN_DAY, MAX_DAY);
-    const verticalScale = this.verticalScale(camera.scale, size);
-    const verticalMargin = size.contentHeight / verticalScale / 2;
-    camera.y = clamp(camera.y, -verticalMargin, this.layout.height + verticalMargin);
-    const pixelsPerDay = DAY_WIDTH * camera.scale;
-    const x = (day) => size.left + size.contentWidth / 2 + (day - camera.day) * pixelsPerDay;
-    const y = (worldY) => size.top + size.contentHeight / 2 + (worldY - camera.y) * verticalScale;
-    const first = Math.max(MIN_DAY, camera.day - size.contentWidth / (2 * pixelsPerDay));
-    const last = Math.min(MAX_DAY, camera.day + size.contentWidth / (2 * pixelsPerDay));
+    if (!this.camera) return;
+    const pxPerDay = clamp(this.camera.pxPerDay, MIN_PX_PER_DAY, MAX_PX_PER_DAY);
+    this.camera.pxPerDay = pxPerDay;
+    const level = getZoomLevel(pxPerDay);
+    const size = this.geometry(level);
+    if (size.contentWidth <= 0 || size.contentHeight <= 0) return;
+
+    const today = dateKey();
+    this.layout = layoutSchedule(this.entries, today, { pxPerDay, level });
+
+    if (level !== this.lastReportedLevel) {
+      this.lastReportedLevel = level;
+      this.onLevelChange(level, pxPerDay);
+    }
+
+    const maxScrollY = Math.max(0, this.layout.height - size.contentHeight + 24);
+    this.camera.scrollY = clamp(this.camera.scrollY, 0, maxScrollY);
+    const verticalCenterOffset = this.layout.height < size.contentHeight * 0.85
+      ? Math.max(8, (size.contentHeight - this.layout.height) * 0.25)
+      : 8;
+
+    const x = (day) => size.left + size.contentWidth / 2 + (day - this.camera.day) * pxPerDay;
+    const y = (worldY) => size.top + verticalCenterOffset + worldY - this.camera.scrollY;
+
+    const first = Math.max(MIN_DAY, this.camera.day - size.contentWidth / (2 * pxPerDay));
+    const last = Math.min(MAX_DAY, this.camera.day + size.contentWidth / (2 * pxPerDay));
+
     this.viewport.style.setProperty('--map-axis-width', `${size.left}px`);
-    this.viewport.dataset.scale = String(camera.scale);
-    this.viewport.dataset.verticalScale = String(verticalScale);
-    this.viewport.dataset.centerDay = String(camera.day);
-    this.viewport.dataset.centerY = String(camera.y);
-    this.viewport.dataset.detail = camera.scale < .3 ? 'overview' : camera.scale < 1 ? 'compact' : 'detail';
+    this.viewport.style.setProperty('--map-top-offset', `${size.topSafe}px`);
+    this.viewport.style.setProperty('--map-content-top', `${size.top}px`);
+    this.viewport.style.setProperty('--map-bottom-offset', `${size.bottom}px`);
+    this.viewport.dataset.level = level;
+    this.viewport.dataset.pxPerDay = pxPerDay.toFixed(2);
+    this.viewport.dataset.scale = (pxPerDay / DAY_WIDTH).toFixed(4);
+
     for (const layer of [this.background, this.connectors]) {
       layer.setAttribute('viewBox', `0 0 ${size.width} ${size.height}`);
       layer.setAttribute('width', size.width);
       layer.setAttribute('height', size.height);
     }
-    const background = document.createDocumentFragment();
-    const groupLabels = document.createDocumentFragment();
+
+    const bgFrag = document.createDocumentFragment();
+    const labelFrag = document.createDocumentFragment();
+
+    // Swimlane bands (Week & Month views)
     for (const group of this.layout.groups) {
       const top = y(group.y);
-      const height = group.height * verticalScale;
-      if (top + height < size.top || top > size.height) continue;
-      background.append(svg('rect', { x: size.left, y: top, width: size.contentWidth, height, rx: Math.min(18, 18 * verticalScale), class: 'map-band' }));
-      const label = element('button', 'map-topic-button', group.category);
-      label.type = 'button';
-      label.dataset.category = group.category;
-      label.dataset.group = group.category;
-      label.dataset.noRipple = 'true';
-      label.setAttribute('aria-label', `放大查看${group.category}`);
-      label.title = `放大查看${group.category}`;
-      label.style.top = `${clamp(top + 4, size.top + 4, size.height - 44)}px`;
-      groupLabels.append(label);
+      const height = group.height;
+      if (top + height < size.top || top > size.height - size.bottom) continue;
+      bgFrag.append(svg('rect', {
+        x: size.left + 6,
+        y: top,
+        width: Math.max(0, size.contentWidth - 12),
+        height,
+        rx: 18,
+        class: 'map-band',
+      }));
+      const topicBtn = element('button', 'map-topic-button', group.category);
+      topicBtn.type = 'button';
+      topicBtn.dataset.category = group.category;
+      topicBtn.dataset.group = group.category;
+      topicBtn.setAttribute('aria-label', `聚焦${group.category}泳道`);
+      topicBtn.style.top = `${clamp(top + 8, size.top + 6, size.height - size.bottom - 38)}px`;
+      labelFrag.append(topicBtn);
     }
-    const axisLabels = document.createDocumentFragment();
-    for (const day of this.ticks(first, last, pixelsPerDay)) {
-      const left = x(day);
-      background.append(svg('line', { x1: left, x2: left, y1: size.top, y2: size.height, class: 'map-grid-line' }));
-      const date = dateFromDay(day);
-      const [year, month, dateOfMonth] = date.split('-').map(Number);
-      const label = element('button', 'map-date-tick', pixelsPerDay >= 8 ? `${month}/${dateOfMonth}` : pixelsPerDay >= 1.8 ? `${year}/${month}` : String(year));
-      label.type = 'button';
-      label.dataset.date = date;
-      label.dataset.noRipple = 'true';
-      label.setAttribute('aria-label', `查看${date}当天`);
-      label.style.left = `${left}px`;
-      axisLabels.append(label);
-    }
-    const currentX = x(dayNumber(dateKey()));
-    if (currentX >= size.left && currentX <= size.width) background.append(svg('line', { x1: currentX, x2: currentX, y1: size.top, y2: size.height, class: 'map-today-line' }));
-    this.background.replaceChildren(background);
-    this.labels.replaceChildren(groupLabels);
-    this.axis.replaceChildren(axisLabels);
 
+    // Time ruler & vertical grid lines
+    const axisFrag = document.createDocumentFragment();
+    for (const tick of this.buildTicks(first, last, pxPerDay, level)) {
+      const left = x(tick.day);
+      if (left < size.left - 30 || left > size.width + 30) continue;
+      if (left >= size.left) {
+        bgFrag.append(svg('line', {
+          x1: left,
+          x2: left,
+          y1: size.top,
+          y2: size.height - size.dockReserve,
+          class: tick.isYearStart ? 'map-grid-line is-year' : tick.isMajor ? 'map-grid-line is-major' : 'map-grid-line',
+        }));
+      }
+      const tickBtn = element(
+        'button',
+        `map-date-tick${tick.isYearStart ? ' is-year' : ''}${tick.isMajor ? ' is-major' : ''}${tick.isToday ? ' is-today' : ''}`,
+        tick.subLabel ? `${tick.label} ${tick.subLabel}` : tick.label,
+      );
+      tickBtn.type = 'button';
+      tickBtn.dataset.date = tick.date;
+      tickBtn.style.left = `${left}px`;
+      tickBtn.setAttribute('aria-label', `定位到 ${tick.date}`);
+      axisFrag.append(tickBtn);
+    }
+
+    // Today highlight line & pill
+    const todayX = x(dayNumber(today) + 0.5);
+    if (todayX >= size.left && todayX <= size.width) {
+      bgFrag.append(svg('line', {
+        x1: todayX,
+        x2: todayX,
+        y1: size.top - 6,
+        y2: size.height - size.dockReserve,
+        class: 'map-today-line',
+      }));
+      if (level !== 'week') {
+        const badge = element('span', 'map-today-flag', '今天');
+        badge.style.left = `${todayX}px`;
+        axisFrag.append(badge);
+      }
+    }
+
+    // Month-view milestone preparation light bands
+    for (const band of this.layout.prepBands || []) {
+      const x1 = x(band.startDay);
+      const x2 = x(band.endDay);
+      const bandY = y(band.y);
+      if (x2 < size.left || x1 > size.width) continue;
+      bgFrag.append(svg('rect', {
+        x: Math.max(size.left, x1),
+        y: bandY,
+        width: Math.max(8, Math.min(size.width, x2) - Math.max(size.left, x1)),
+        height: 6,
+        rx: 3,
+        class: `map-prep-band color-${band.color || 'purple'}`,
+      }));
+    }
+
+    // Quarter-view milestone vertical stems & timeline prep bands
+    const connectorFrag = document.createDocumentFragment();
+    if (level === 'quarter' && this.layout.anchors.length) {
+      const baseLineScreenY = y(this.layout.baselineY);
+      bgFrag.append(svg('line', {
+        x1: size.left,
+        x2: size.width,
+        y1: baseLineScreenY,
+        y2: baseLineScreenY,
+        class: 'map-quarter-baseline',
+      }));
+      for (const anchor of this.layout.anchors) {
+        const anchorX = x(anchor.anchorDay);
+        const x1 = x(anchor.prepStartDay);
+        const x2 = x(anchor.prepEndDay);
+        const tagBottom = y(anchor.tagBottomY);
+        if (x2 >= 0 && x1 <= size.width) {
+          bgFrag.append(svg('rect', {
+            x: Math.max(0, x1),
+            y: baseLineScreenY - 4,
+            width: Math.max(8, Math.min(size.width, x2) - Math.max(0, x1)),
+            height: 8,
+            rx: 4,
+            class: `map-prep-band color-${anchor.color || 'purple'}`,
+          }));
+        }
+        if (anchorX >= -10 && anchorX <= size.width + 10) {
+          connectorFrag.append(svg('line', {
+            x1: anchorX,
+            x2: anchorX,
+            y1: tagBottom,
+            y2: baseLineScreenY,
+            class: `map-anchor-stem color-${anchor.color || 'purple'}`,
+          }));
+          connectorFrag.append(svg('circle', {
+            cx: anchorX,
+            cy: baseLineScreenY,
+            r: 4.5,
+            class: `map-anchor-dot color-${anchor.color || 'purple'}`,
+          }));
+        }
+      }
+    }
+
+    this.background.replaceChildren(bgFrag);
+    this.labels.replaceChildren(labelFrag);
+    this.labels.hidden = size.left === 0;
+    this.axis.replaceChildren(axisFrag);
+
+    // Render semantic nodes (Week cards, Month capsules/cards, Quarter compact tags, Year pure horizontal bars)
     const visible = new Set();
     const positions = new Map();
+
     for (const node of this.layout.nodes) {
       const left = x(node.day);
       const top = y(node.y);
-      const width = Math.max(18, node.width * camera.scale);
-      const height = Math.max(3, node.height * verticalScale);
+      const width = node.width;
+      const visualExtent = node.occupiedWidthPx || width;
+      const height = node.height;
       positions.set(node.entry.id, { left, top, width, height });
-      if (left + width < size.left || left > size.width || top + height < size.top || top > size.height) continue;
-      visible.add(node.entry.id);
-      let button = this.buttons.get(node.entry.id);
-      if (!button) {
-        button = element('button', 'map-node');
-        button.type = 'button';
-        button.dataset.entryId = node.entry.id;
-        button.dataset.noRipple = 'true';
-        const icon = element('span', 'map-node-icon');
-        icon.setAttribute('aria-hidden', 'true');
-        const copy = element('span', 'map-node-copy');
-        copy.append(element('span', 'map-node-title'), element('span', 'map-node-time'));
-        const duration = element('span', 'map-duration');
-        duration.setAttribute('aria-hidden', 'true');
-        button.append(icon, copy, duration);
-        this.buttons.set(node.entry.id, button);
-        this.nodeLayer.append(button);
+
+      if (left + visualExtent < size.left - 40 || left > size.width + 40 || top + height < size.top - 30 || top > size.height) {
+        continue;
       }
-      button.className = `map-node ${node.entry.kind}${node.entry.done ? ' is-done' : ''}${node.parentId ? ' is-linked' : ''}`;
-      button.dataset.category = node.entry.category;
-      button.dataset.parentId = node.parentId || '';
-      button.style.left = `${left}px`;
-      button.style.top = `${top}px`;
-      button.style.width = `${width}px`;
-      button.style.height = `${height}px`;
-      button.querySelector('.map-node-icon').hidden = height < 18 || camera.scale >= .3 && camera.scale < .65;
-      const kind = { event: '日程', task: node.entry.done ? '已完成待办' : '待办', notice: '仅知晓' }[node.entry.kind];
-      const description = `${node.entry.title}，${kind}，${node.entry.date}，${timeLabel(node.entry)}${node.parentId ? '，关联待办' : ''}`;
-      button.setAttribute('aria-label', `${camera.scale < .65 ? '放大查看' : '编辑'}${description}`);
-      button.title = description;
-      button.querySelector('.map-node-icon').textContent = node.entry.kind === 'notice' ? 'ⓘ' : node.entry.kind === 'task' ? node.entry.done ? '✓' : '□' : '▱';
-      button.querySelector('.map-node-title').textContent = node.entry.title;
-      button.querySelector('.map-node-time').textContent = timeLabel(node.entry);
-      button.querySelector('.map-duration').style.width = `${Math.min(width, Math.max(4, (node.end - node.day) * pixelsPerDay))}px`;
+
+      visible.add(node.entry.id);
+      let btn = this.buttons.get(node.entry.id);
+      if (!btn || btn.dataset.mode !== node.displayMode) {
+        btn?.remove();
+        btn = this.createNodeButton(node);
+        this.buttons.set(node.entry.id, btn);
+        this.nodeLayer.append(btn);
+      }
+      this.updateNodeButton(btn, node, { left, top, width, height, pxPerDay, today });
     }
-    for (const [id, button] of this.buttons) {
-      if (!visible.has(id)) { button.remove(); this.buttons.delete(id); }
+
+    for (const [id, btn] of this.buttons) {
+      if (!visible.has(id)) {
+        btn.remove();
+        this.buttons.delete(id);
+      }
     }
-    const paths = document.createDocumentFragment();
+
+    // Parent-child curved connectors in Week & Month swimlanes
     for (const link of this.layout.links) {
       const from = positions.get(link.from);
       const to = positions.get(link.to);
       if (!from || !to) continue;
-      if (Math.max(from.left + from.width, to.left + to.width) < size.left || Math.min(from.left, to.left) > size.width || Math.min(from.top, to.top) > size.height || Math.max(from.top + from.height, to.top + to.height) < size.top) continue;
-      const x1 = from.left + Math.min(from.width / 2, 50);
+      if (Math.max(from.left + from.width, to.left + to.width) < size.left || Math.min(from.left, to.left) > size.width) continue;
+      const x1 = from.left + Math.min(from.width / 2, 42);
       const y1 = from.top + from.height;
-      const x2 = to.left + Math.min(to.width / 2, 50);
+      const x2 = to.left + Math.min(to.width / 2, 42);
       const y2 = to.top;
-      const middle = (y1 + y2) / 2;
-      paths.append(svg('path', { d: `M${x1} ${y1} C${x1} ${middle} ${x2} ${middle} ${x2} ${y2}`, class: 'map-link', 'data-from': link.from, 'data-to': link.to }));
+      const mid = (y1 + y2) / 2;
+      connectorFrag.append(svg('path', {
+        d: `M${x1} ${y1} C${x1} ${mid} ${x2} ${mid} ${x2} ${y2}`,
+        class: 'map-link',
+      }));
     }
-    this.connectors.replaceChildren(paths);
-    const centerDate = dateFromDay(clamp(Math.floor(camera.day), MIN_DAY, MAX_DAY));
-    this.panel.querySelector('#map-date-picker').value = centerDate;
-    this.panel.querySelector('#map-date-caption').textContent = centerDate.replaceAll('-', '/');
-    this.panel.querySelector('#map-range').textContent = `${dateFromDay(first).replaceAll('-', '/')} — ${dateFromDay(last).replaceAll('-', '/')}`;
-    const percent = camera.scale < .01 ? '<1%' : `${Math.round(camera.scale * 100)}%`;
-    this.panel.querySelector('#map-zoom-value').textContent = percent;
-    this.zoomSlider.value = clamp(Math.log2(camera.scale / .125) / 5 * 100, 0, 100);
-    this.zoomSlider.setAttribute('aria-valuetext', `缩放 ${percent}`);
-    this.panel.querySelector('#map-zoom-in').disabled = camera.scale >= MAX_SCALE;
-    this.panel.querySelector('#map-zoom-out').disabled = camera.scale <= MIN_SCALE;
+    this.connectors.replaceChildren(connectorFrag);
+
+    // Bottom daily routine density heatbars (Quarter & Year views)
+    if (level === 'quarter' || level === 'year') {
+      this.heatStrip.hidden = false;
+      const heatFrag = document.createDocumentFragment();
+      const caption = element('span', 'map-heat-caption', level === 'quarter' ? '每两周安排' : '每月安排');
+      heatFrag.append(caption);
+      for (const bar of this.layout.heatbars) {
+        const left = x(bar.start);
+        const right = x(bar.end);
+        const w = Math.max(12, right - left - 3);
+        if (left + w < 0 || left > size.width) continue;
+        const cell = element('button', 'map-heat-cell');
+        cell.type = 'button';
+        cell.dataset.heatStart = String(bar.start);
+        cell.dataset.heatEnd = String(bar.end);
+        cell.dataset.targetPx = String(bar.targetPxPerDay);
+        cell.style.left = `${left + 1.5}px`;
+        cell.style.width = `${w}px`;
+        cell.style.setProperty('--heat-intensity', bar.intensity.toFixed(2));
+        cell.title = `${bar.label} ${bar.count} 项日常（点击放大查看）`;
+        cell.setAttribute('aria-label', `${bar.label}，共 ${bar.count} 项日常安排，点击放大`);
+        const fill = element('span', 'map-heat-fill');
+        const countTag = w >= 32 ? element('span', 'map-heat-count', `${bar.count}`) : null;
+        cell.append(fill);
+        if (countTag) cell.append(countTag);
+        heatFrag.append(cell);
+      }
+      this.heatStrip.replaceChildren(heatFrag);
+    } else {
+      this.heatStrip.hidden = true;
+      this.heatStrip.replaceChildren();
+    }
+
+    // Empty hint when there are no milestones in macro/year view or no entries at all
+    if (!this.entries.length) {
+      this.emptyHint.textContent = '暂无安排';
+      this.emptyHint.hidden = false;
+    } else if ((level === 'year' || level === 'quarter') && !this.layout.nodes.length) {
+      this.emptyHint.textContent = '暂无考试或比赛';
+      this.emptyHint.hidden = false;
+    } else {
+      this.emptyHint.hidden = true;
+    }
+
+    const zoomInBtn = this.panel.querySelector('#map-zoom-in');
+    const zoomOutBtn = this.panel.querySelector('#map-zoom-out');
+    if (zoomInBtn) zoomInBtn.disabled = pxPerDay >= MAX_PX_PER_DAY * 0.99;
+    if (zoomOutBtn) zoomOutBtn.disabled = pxPerDay <= MIN_PX_PER_DAY * 1.01;
+  }
+
+  createNodeButton(node) {
+    const btn = element('button', 'map-node');
+    btn.type = 'button';
+    btn.dataset.entryId = node.entry.id;
+    btn.dataset.mode = node.displayMode;
+
+    if (node.displayMode === 'year-bar') {
+      const track = element('span', 'year-bar-fill');
+      const inlineLabel = element('span', 'year-bar-inline-label');
+      const dot = element('span', 'year-bar-dot');
+      dot.setAttribute('aria-hidden', 'true');
+      track.append(inlineLabel, dot);
+      const sideLabel = element('span', 'year-bar-side-label');
+      btn.append(track, sideLabel);
+      return btn;
+    }
+
+    if (node.displayMode === 'quarter-tag') {
+      const dot = element('span', 'quarter-tag-dot');
+      dot.innerHTML = VECTOR_ICONS.milestone;
+      btn.append(
+        dot,
+        element('span', 'quarter-tag-title'),
+        element('span', 'quarter-tag-meta'),
+      );
+      return btn;
+    }
+
+    if (node.displayMode === 'capsule') {
+      btn.append(
+        element('span', 'capsule-dot'),
+        element('span', 'capsule-title'),
+      );
+      return btn;
+    }
+
+    // Full card / Milestone card
+    const topRow = element('span', 'map-card-head');
+    topRow.append(
+      element('span', 'map-node-icon'),
+      element('span', 'map-node-title'),
+      element('span', 'map-countdown-pill'),
+    );
+    const metaRow = element('span', 'map-node-time');
+    const duration = element('span', 'map-duration');
+    duration.setAttribute('aria-hidden', 'true');
+    btn.append(topRow, metaRow, duration);
+    return btn;
+  }
+
+  updateNodeButton(btn, node, { left, top, width, height, pxPerDay, today }) {
+    const { entry } = node;
+    const isHighlighted = this.highlightId === entry.id;
+    btn.dataset.color = entry.color || 'purple';
+    btn.dataset.category = entry.category;
+    btn.className = [
+      'map-node',
+      `mode-${node.displayMode}`,
+      entry.kind,
+      node.isMilestone ? 'is-milestone' : '',
+      entry.done ? 'is-done' : '',
+      node.parentId ? 'is-linked' : '',
+      isHighlighted ? 'is-highlighted' : '',
+    ].filter(Boolean).join(' ');
+
+    btn.style.left = `${left}px`;
+    btn.style.top = `${top}px`;
+    btn.style.height = `${height}px`;
+
+    const kindLabel = node.isMilestone
+      ? '考试或比赛'
+      : ({ event: '日程', task: entry.done ? '已完成待办' : '待办', notice: '仅知晓' }[entry.kind] || '日程');
+    const aria = `${entry.title}，${kindLabel}，${entry.date}`;
+    btn.setAttribute('aria-label', aria);
+    btn.title = `${entry.title} (${entry.date})`;
+
+    if (node.displayMode === 'year-bar') {
+      btn.style.width = `${width}px`;
+      const inline = btn.querySelector('.year-bar-inline-label');
+      const side = btn.querySelector('.year-bar-side-label');
+      const text = `${entry.title} ${node.shortDate}`;
+      if (node.labelPlacement === 'inside') {
+        inline.textContent = text;
+        inline.hidden = false;
+        side.textContent = '';
+        side.hidden = true;
+      } else {
+        inline.textContent = '';
+        inline.hidden = true;
+        side.textContent = text;
+        side.hidden = false;
+      }
+      return;
+    }
+
+    btn.style.width = `${width}px`;
+
+    if (node.displayMode === 'quarter-tag') {
+      btn.querySelector('.quarter-tag-title').textContent = entry.title;
+      btn.querySelector('.quarter-tag-meta').textContent = `${node.shortDate} ${node.countdown.shortLabel}`;
+      return;
+    }
+
+    if (node.displayMode === 'capsule') {
+      btn.querySelector('.capsule-title').textContent = entry.title;
+      return;
+    }
+
+    // Week / Month milestone-card or full card
+    const icon = btn.querySelector('.map-node-icon');
+    const nextIconKey = node.isMilestone
+      ? 'milestone'
+      : entry.kind === 'notice'
+        ? 'notice'
+        : entry.kind === 'task'
+          ? (entry.done ? 'taskDone' : 'taskTodo')
+          : 'event';
+    if (icon.dataset.iconKey !== nextIconKey) {
+      icon.dataset.iconKey = nextIconKey;
+      icon.innerHTML = VECTOR_ICONS[nextIconKey];
+    }
+    btn.querySelector('.map-node-title').textContent = entry.title;
+
+    const pill = btn.querySelector('.map-countdown-pill');
+    if (node.isMilestone) {
+      const cd = node.countdown || countdownInfo(entry.date, today);
+      pill.textContent = cd.shortLabel;
+      pill.dataset.state = cd.state;
+      pill.hidden = false;
+    } else {
+      pill.hidden = true;
+    }
+
+    const timeEl = btn.querySelector('.map-node-time');
+    if (node.displayMode === 'milestone-card' && pxPerDay < 85) {
+      const subDone = (entry.subtasks || []).filter((s) => s.done).length;
+      const subTotal = (entry.subtasks || []).length;
+      timeEl.textContent = subTotal
+        ? `${shortDateLabel(entry.date)} 备考 ${subDone}/${subTotal}`
+        : `${shortDateLabel(entry.date)}${entry.prepDays ? ` 提前${entry.prepDays}天` : ''}`;
+    } else {
+      const subDone = (entry.subtasks || []).filter((s) => s.done).length;
+      const subTotal = (entry.subtasks || []).length;
+      const baseTime = timeLabel(entry);
+      timeEl.textContent = subTotal ? `${baseTime} 清单 ${subDone}/${subTotal}` : baseTime;
+    }
+
+    const dur = btn.querySelector('.map-duration');
+    dur.style.width = `${Math.min(width, Math.max(6, (node.end - node.day) * pxPerDay))}px`;
   }
 }

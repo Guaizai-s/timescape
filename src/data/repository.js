@@ -1,25 +1,68 @@
-import { categories, exampleEntries, isDateKey, entryInterval } from '../schedule.js';
+import {
+  categories,
+  defaultColorForEntry,
+  defaultPrepDays,
+  entryInterval,
+  exampleEntries,
+  isDateKey,
+  PASTEL_COLORS,
+} from '../schedule.js';
 
 export const STORAGE_KEY = 'timescape.v1'; // Keep the origin's existing records and theme.
 export const SCHEMA_VERSION = 2;
+export const VALID_KINDS = ['event', 'task', 'notice', 'milestone'];
+
+function normalizeSubtasks(subtasks) {
+  if (!Array.isArray(subtasks)) return [];
+  const seen = new Set();
+  const result = [];
+  for (let index = 0; index < subtasks.length && result.length < 50; index++) {
+    const raw = subtasks[index];
+    if (!raw || typeof raw !== 'object') continue;
+    const text = typeof raw.text === 'string' ? raw.text.trim().slice(0, 120) : '';
+    if (!text) continue;
+    let id = typeof raw.id === 'string' && /^[\w-]{1,64}$/.test(raw.id) ? raw.id : `sub-${index + 1}`;
+    while (seen.has(id)) id = `${id}_${index + 1}`;
+    seen.add(id);
+    result.push({ id, text, done: Boolean(raw.done) });
+  }
+  return result;
+}
 
 export function normalizeEntry(entry) {
-  const allDay = entry.kind === 'notice' || (typeof entry.allDay === 'boolean' ? entry.allDay : !entry.start);
+  const kind = entry.kind ?? entry.type ?? 'event';
+  const title = typeof entry.title === 'string' ? entry.title.trim() : '';
+  const isMilestone = kind === 'milestone' || Boolean(entry.isMilestone);
+  const allDay = kind === 'notice' || (typeof entry.allDay === 'boolean' ? entry.allDay : !entry.start);
+  const rawPrep = entry.prepDays === undefined || entry.prepDays === null || entry.prepDays === ''
+    ? (isMilestone ? defaultPrepDays(title) : 0)
+    : Number(entry.prepDays);
+  const prepDays = Number.isFinite(rawPrep) ? Math.max(0, Math.min(730, Math.round(rawPrep))) : NaN;
+  const color = PASTEL_COLORS.includes(entry.color)
+    ? entry.color
+    : defaultColorForEntry({ ...entry, title, kind, isMilestone });
   return {
     ...entry,
-    title: typeof entry.title === 'string' ? entry.title.trim() : '',
+    kind,
+    isMilestone,
+    title,
+    color,
+    prepDays,
+    subtasks: normalizeSubtasks(entry.subtasks),
     endDate: entry.endDate || entry.date,
     allDay,
     start: allDay ? '' : entry.start || '',
     end: allDay ? '' : entry.end || '',
-    done: entry.kind === 'task' && Boolean(entry.done),
-    linkId: entry.kind === 'task' ? entry.linkId || '' : '',
+    done: kind !== 'notice' && Boolean(entry.done),
+    linkId: kind === 'task' ? entry.linkId || '' : '',
   };
 }
 
 export function validateEntry(entry) {
   if (!entry.title || entry.title.length > 120) return '请输入 1–120 字的安排名称。';
-  if (!['event', 'task', 'notice'].includes(entry.kind) || !categories.includes(entry.category)) return '请选择有效的类型和主题。';
+  if (!VALID_KINDS.includes(entry.kind) || !categories.includes(entry.category)) return '请选择有效的类型和主题。';
+  if (!PASTEL_COLORS.includes(entry.color)) return '请选择有效的卡片颜色。';
+  if (!Number.isInteger(entry.prepDays) || entry.prepDays < 0 || entry.prepDays > 730) return '提前备考天数须在 0–730 天之间。';
   if (!isDateKey(entry.date) || !isDateKey(entry.endDate)) return '请选择有效的开始和结束日期。';
   if (entry.endDate < entry.date) return '结束日期不能早于开始日期。';
   const isTime = (value) => /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
@@ -44,11 +87,16 @@ export function normalizeSchedule(input) {
     ids.add(entry.id);
     return entry;
   });
-  const events = new Set(entries.filter(({ kind }) => kind === 'event').map(({ id }) => id));
+  const linkTargets = new Set(entries.filter(({ kind, isMilestone }) => kind === 'event' || kind === 'milestone' || isMilestone).map(({ id }) => id));
   for (const entry of entries) {
-    if (entry.linkId && !events.has(entry.linkId)) entry.linkId = '';
+    if (entry.linkId && !linkTargets.has(entry.linkId)) entry.linkId = '';
   }
-  return { ...input, schemaVersion: SCHEMA_VERSION, entries, theme: ['system', 'light', 'dark'].includes(input.theme) ? input.theme : 'system' };
+  return {
+    ...input,
+    schemaVersion: SCHEMA_VERSION,
+    entries,
+    theme: ['system', 'light', 'dark'].includes(input.theme) ? input.theme : 'system',
+  };
 }
 
 export function loadSchedule(today, storage = globalThis.localStorage) {
