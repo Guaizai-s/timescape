@@ -1,10 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { addDays, daySegment, isDateKey, parseQuickEntry } from '../src/schedule.js';
-import { entriesOnDate, loadSchedule, normalizeEntry, normalizeSchedule, saveSchedule, STORAGE_KEY, validateEntry } from '../src/data/repository.js';
+import {
+  addDays,
+  countdownInfo,
+  daySegment,
+  isDateKey,
+  PASTEL_COLORS,
+  parseQuickEntry,
+} from '../src/schedule.js';
+import {
+  entriesOnDate,
+  loadSchedule,
+  normalizeEntry,
+  normalizeSchedule,
+  saveSchedule,
+  STORAGE_KEY,
+  validateEntry,
+} from '../src/data/repository.js';
 
 const today = '2026-11-09';
-const entry = (changes = {}) => normalizeEntry({ id: 'event-1', title: '安排', kind: 'event', category: '生活', date: today, start: '15:00', end: '16:00', ...changes });
+const entry = (changes = {}) => normalizeEntry({
+  id: 'event-1',
+  title: '安排',
+  kind: 'event',
+  category: '生活',
+  date: today,
+  start: '15:00',
+  end: '16:00',
+  ...changes,
+});
 
 for (const [text, expected] of [
   ['下午3点上课', { title: '上课', start: '15:00', end: '', date: today, endDate: today, kind: 'event', allDay: false }],
@@ -19,6 +43,12 @@ for (const [text, expected] of [
   ['仅知晓 明天到后天校运会', { title: '校运会', date: '2026-11-10', endDate: '2026-11-11', kind: 'notice', allDay: true }],
   ['待办 下午三点背单词', { title: '背单词', kind: 'task', start: '15:00', allDay: false }],
   ['背单词', { title: '背单词', kind: 'task', allDay: true, start: '' }],
+  ['明年6月14日 六级考试', { title: '六级考试', date: '2027-06-14', endDate: '2027-06-14', kind: 'milestone', isMilestone: true, prepDays: 45, category: '备考', allDay: true }],
+  ['明年六月十四号下午三点 六级考试', { title: '六级考试', date: '2027-06-14', start: '15:00', kind: 'milestone', isMilestone: true, allDay: false }],
+  ['2027年9月10日 数学建模国赛', { title: '数学建模国赛', date: '2027-09-10', kind: 'milestone', isMilestone: true, prepDays: 60, category: '备考' }],
+  ['2027年12月20日 考研初试', { title: '考研初试', date: '2027-12-20', kind: 'milestone', isMilestone: true, prepDays: 60 }],
+  ['后天 DDL 提交开题答辩材料', { title: 'DDL 提交开题答辩材料', date: '2026-11-11', kind: 'milestone', isMilestone: true, prepDays: 30 }],
+  ['待办 报名六级考试', { title: '报名六级考试', kind: 'task', isMilestone: false, prepDays: 0 }],
 ]) {
   test(`识别：${text}`, () => {
     const draft = parseQuickEntry(text, today);
@@ -34,6 +64,7 @@ test('无效日期和时间不会被悄悄当成有效时间', () => {
   assert.equal(isDateKey('0001-01-01'), true);
   assert.equal(isDateKey('9999-12-31'), true);
   assert.equal(parseQuickEntry('2月30日上课', today).date, '');
+  assert.equal(parseQuickEntry('明年2月29日考试', today).date, '');
   assert.ok(parseQuickEntry('25:00上课', today).warning);
   assert.equal(addDays('2026-12-31', 1), '2027-01-01');
 });
@@ -62,16 +93,47 @@ test('全天结束日期包含在范围内；无结束时间仅落在开始日',
   assert.equal(entriesOnDate([point], '2026-11-10').length, 0);
 });
 
-test('跨天时间和日期校验', () => {
+test('跨天时间和日期校验及新增字段校验', () => {
   assert.ok(validateEntry(entry({ endDate: '2026-11-08' })));
   assert.ok(validateEntry(entry({ end: '14:00' })));
   assert.ok(validateEntry(entry({ endDate: '2026-11-10', end: '' })));
   assert.ok(validateEntry(entry({ start: '24:00' })));
+  assert.ok(validateEntry({ ...entry(), color: 'neon' }));
+  assert.ok(validateEntry({ ...entry(), prepDays: -5 }));
   assert.equal(validateEntry(entry({ endDate: '2026-11-10', start: '23:00', end: '01:00' })), '');
   assert.equal(validateEntry(entry({ allDay: true, start: '', end: '' })), '');
 });
 
-test('原有数据无损升级，保留 ID、关联、完成状态和配色', () => {
+test('里程碑扩展字段归一化：color、prepDays、subtasks 与倒计时', () => {
+  assert.equal(PASTEL_COLORS.length, 9);
+  const ms = normalizeEntry({
+    id: 'cet6',
+    title: '大学英语六级考试',
+    type: 'milestone',
+    category: '备考',
+    date: '2027-06-14',
+    subtasks: [
+      { id: 's1', text: ' 刷完真题 ', done: 1 },
+      { id: 's1', text: '背高频词', done: 0 },
+      { text: '   ' },
+    ],
+  });
+  assert.equal(ms.kind, 'milestone');
+  assert.equal(ms.isMilestone, true);
+  assert.equal(ms.prepDays, 45);
+  assert.ok(PASTEL_COLORS.includes(ms.color));
+  assert.equal(ms.subtasks.length, 2);
+  assert.equal(ms.subtasks[0].text, '刷完真题');
+  assert.equal(ms.subtasks[0].done, true);
+  assert.notEqual(ms.subtasks[0].id, ms.subtasks[1].id);
+
+  const cd = countdownInfo('2026-11-19', today);
+  assert.equal(cd.days, 10);
+  assert.equal(cd.label, '还有 10 天');
+  assert.equal(countdownInfo(today, today).label, '今天');
+});
+
+test('原有数据无损升级，保留 ID、关联、完成状态和配色，同时支持关联里程碑', () => {
   const old = { theme: 'dark', entries: [
     { id: 'exam', title: '四级考试', kind: 'event', category: '备考', date: today, start: '09:00', end: '11:20', demo: true },
     { id: 'words', title: '背单词', kind: 'task', category: '备考', date: today, start: '', end: '', linkId: 'exam', done: true },
@@ -82,12 +144,22 @@ test('原有数据无损升级，保留 ID、关联、完成状态和配色', ()
   assert.equal(loaded.schemaVersion, 2);
   assert.equal(loaded.theme, 'dark');
   assert.equal(loaded.entries[0].endDate, today);
+  assert.ok(PASTEL_COLORS.includes(loaded.entries[0].color));
+  assert.deepEqual(loaded.entries[0].subtasks, []);
   assert.equal(loaded.entries[1].allDay, true);
   assert.equal(loaded.entries[1].done, true);
   assert.equal(loaded.entries[1].linkId, 'exam');
   assert.equal(stored.get(STORAGE_KEY), JSON.stringify(old), 'reading does not overwrite storage');
   saveSchedule(loaded, storage);
   assert.deepEqual(loadSchedule(today, storage), loaded);
+
+  const linkedToMilestone = normalizeSchedule({
+    entries: [
+      { id: 'ms-1', title: '国赛', kind: 'milestone', category: '备考', date: '2027-09-10' },
+      { id: 't-1', title: '组队', kind: 'task', category: '备考', date: today, linkId: 'ms-1' },
+    ],
+  });
+  assert.equal(linkedToMilestone.entries[1].linkId, 'ms-1');
 });
 
 test('损坏或未知版本数据不被覆盖，非法导入被拒绝', () => {

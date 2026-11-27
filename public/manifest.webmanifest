@@ -1,0 +1,21 @@
+{
+  "name": "TimeScape 跨年日程地图",
+  "short_name": "TimeScape",
+  "lang": "zh-CN",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#fcfcfc",
+  "theme_color": "#fcfcfc",
+  "icons": [
+    {
+      "type": "image/png",
+      "src": "/icon-128x128.png",
+      "sizes": "128x128"
+    },
+    {
+      "type": "image/png",
+      "src": "/icon-512x512.png",
+      "sizes": "512x512"
+    }
+  ]
+}

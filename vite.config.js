@@ -1,6 +1,12 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 import { GET as health } from './api/health.js';
 import { POST as parse } from './api/parse.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // The same Web Request/Response handlers run locally and as Vercel Functions.
 function apiMiddleware(server) {
@@ -36,6 +42,15 @@ function apiMiddleware(server) {
 }
 
 export default defineConfig({
-  plugins: [{ name: 'timescape-local-api', configureServer: apiMiddleware, configurePreviewServer: apiMiddleware }],
+  plugins: [
+    react(),
+    tailwindcss(),
+    { name: 'timescape-local-api', configureServer: apiMiddleware, configurePreviewServer: apiMiddleware },
+  ],
+  resolve: {
+    alias: {
+      '@': path.resolve(__dirname, './src'),
+    },
+  },
   build: { target: 'es2022', sourcemap: false },
 });
