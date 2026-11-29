@@ -10,16 +10,11 @@ import {
   FlagIcon,
   Link2Icon,
   MapPinIcon,
-  PlusIcon,
   SparklesIcon,
-  TargetIcon,
 } from "lucide-react"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
   Empty,
-  EmptyContent,
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
@@ -28,9 +23,11 @@ import { goalActiveOn } from "@/data/goals.js"
 import { entriesOnDate } from "@/data/repository.js"
 import { getLunarOrHolidayLabel } from "@/lib/lunar"
 import {
+  addDays,
   dateKey,
   daySegment,
   displayDate,
+  isDateKey,
   isMilestoneEntry,
   timeLabel,
 } from "@/schedule.js"
@@ -49,15 +46,33 @@ interface CalendarCell {
   inMonth: boolean
 }
 
+function sundayOfWeek(key: string): string {
+  const [y, m, d] = key.split("-").map(Number)
+  const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay() // 0 = Sun
+  return addDays(key, -weekday)
+}
+
+function buildWeekCells(selectedDay: string, activeMonth: number): CalendarCell[] {
+  const start = sundayOfWeek(selectedDay)
+  return Array.from({ length: 7 }, (_, i) => {
+    const date = addDays(start, i)
+    return {
+      date,
+      dayNum: Number(date.slice(8, 10)),
+      inMonth: Number(date.slice(5, 7)) === activeMonth,
+    }
+  })
+}
+
 function buildMonthCells(year: number, month: number): CalendarCell[] {
   const first = new Date(Date.UTC(year, month - 1, 1))
   const startWeekday = first.getUTCDay()
   const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate()
   const prevMonthDays = new Date(Date.UTC(year, month - 1, 0)).getUTCDate()
+  const totalCells = Math.ceil((startWeekday + daysInMonth) / 7) * 7
 
   const cells: CalendarCell[] = []
 
-  // Leading days from previous month
   const prevY = month === 1 ? year - 1 : year
   const prevM = month === 1 ? 12 : month - 1
   for (let i = startWeekday - 1; i >= 0; i--) {
@@ -69,7 +84,6 @@ function buildMonthCells(year: number, month: number): CalendarCell[] {
     })
   }
 
-  // Current month days
   for (let d = 1; d <= daysInMonth; d++) {
     cells.push({
       date: `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(d).padStart(2, "0")}`,
@@ -78,11 +92,10 @@ function buildMonthCells(year: number, month: number): CalendarCell[] {
     })
   }
 
-  // Trailing days to complete 42 cells (6 rows)
   const nextY = month === 12 ? year + 1 : year
   const nextM = month === 12 ? 1 : month + 1
   let nextD = 1
-  while (cells.length < 42) {
+  while (cells.length < totalCells) {
     cells.push({
       date: `${String(nextY).padStart(4, "0")}-${String(nextM).padStart(2, "0")}-${String(nextD).padStart(2, "0")}`,
       dayNum: nextD,
@@ -112,7 +125,6 @@ interface CalendarViewProps {
   onOpenDetail: (id: string) => void
   onToggleDone: (entry: ScheduleEntry) => void
   onQuickCheckIn: (goalId: string, date: string) => void
-  onNewEntry: (date?: string) => void
 }
 
 export function CalendarView({
@@ -128,36 +140,45 @@ export function CalendarView({
   onOpenDetail,
   onToggleDone,
   onQuickCheckIn,
-  onNewEntry,
 }: CalendarViewProps) {
   const today = dateKey()
   const refYear = today.slice(0, 4)
-  const [viewYear, setViewYear] = useState(() => Number(selectedDay.slice(0, 4)))
-  const [viewMonth, setViewMonth] = useState(() => Number(selectedDay.slice(5, 7)))
+  const [viewYear, viewMonth, viewDay] = selectedDay.split("-").map(Number)
   const [nowClock, setNowClock] = useState(currentClockString)
+  const monthGridRef = useRef<HTMLDivElement>(null)
+  const [monthGridHeight, setMonthGridHeight] = useState(0)
 
-  const dragStartY = useRef<number | null>(null)
-  const [dragOffset, setDragOffset] = useState(0)
+  // Gesture state for pull-down / pull-up and horizontal swipe
+  const gestureRef = useRef<{
+    startX: number
+    startY: number
+    axis: "none" | "x" | "y"
+    pointerId: number
+  } | null>(null)
+  const suppressClickRef = useRef(false)
+  const [dragOffsetY, setDragOffsetY] = useState(0)
 
-  // Keep month header synced when selectedDay jumps to another month
   useEffect(() => {
-    const sy = Number(selectedDay.slice(0, 4))
-    const sm = Number(selectedDay.slice(5, 7))
-    if (sy && sm && (sy !== viewYear || sm !== viewMonth)) {
-      setViewYear(sy)
-      setViewMonth(sm)
-    }
-  }, [selectedDay])
+    const grid = monthGridRef.current
+    if (!expanded || !grid) return
+    const observer = new ResizeObserver(([entry]) => setMonthGridHeight(entry.contentRect.height))
+    observer.observe(grid)
+    return () => observer.disconnect()
+  }, [expanded])
 
-  // Refresh current time indicator every minute
   useEffect(() => {
     const timer = window.setInterval(() => setNowClock(currentClockString()), 60_000)
     return () => window.clearInterval(timer)
   }, [])
 
-  const cells = useMemo(() => buildMonthCells(viewYear, viewMonth), [viewYear, viewMonth])
+  const cells = useMemo(
+    () =>
+      expanded
+        ? buildMonthCells(viewYear, viewMonth)
+        : buildWeekCells(selectedDay, viewMonth),
+    [expanded, viewYear, viewMonth, selectedDay]
+  )
 
-  // Precompute per-day entries & check-ins for all 42 visible cells
   const cellData = useMemo(() => {
     const map = new Map<string, { items: ScheduleEntry[]; checkedGoals: Goal[] }>()
     const goalById = new Map(goals.map((g) => [g.id, g]))
@@ -194,51 +215,100 @@ export function CalendarView({
   }, [entries, selectedDay])
 
   const selectedDayGoals = useMemo(() => {
+    if (selectedDay > today) return []
     const checkedSet = new Set(
       checkIns.filter((c) => c.date === selectedDay).map((c) => c.goalId)
     )
     return goals
-      .filter((g) => goalActiveOn(g, selectedDay))
+      .filter((g) => g.showOnCalendar !== false && goalActiveOn(g, selectedDay))
       .map((goal) => ({ goal, checked: checkedSet.has(goal.id) }))
-  }, [goals, checkIns, selectedDay])
+  }, [goals, checkIns, selectedDay, today])
 
   const shiftMonth = (delta: number) => {
     const idx = viewYear * 12 + (viewMonth - 1) + delta
     const ny = Math.floor(idx / 12)
     const nm = (idx % 12) + 1
     if (ny >= 1 && ny <= 9999) {
-      setViewYear(ny)
-      setViewMonth(nm)
+      const day = Math.min(viewDay, new Date(Date.UTC(ny, nm, 0)).getUTCDate())
+      onSelectDay(`${String(ny).padStart(4, "0")}-${String(nm).padStart(2, "0")}-${String(day).padStart(2, "0")}`)
     }
   }
 
-  const handleDragStart = (clientY: number) => {
-    dragStartY.current = clientY
-    setDragOffset(0)
+  const shiftWeek = (deltaWeeks: number) => {
+    const next = addDays(selectedDay, deltaWeeks * 7)
+    if (isDateKey(next)) onSelectDay(next)
   }
 
-  const handleDragMove = (clientY: number) => {
-    if (dragStartY.current === null) return
-    const dy = clientY - dragStartY.current
-    setDragOffset(Math.max(-80, Math.min(80, dy)))
-  }
-
-  const handleDragEnd = () => {
-    if (dragStartY.current === null) return
-    if (!expanded && dragOffset > 32) {
-      onExpandedChange(true)
-    } else if (expanded && dragOffset < -32) {
-      onExpandedChange(false)
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!e.isPrimary || (e.pointerType === "mouse" && e.button !== 0)) return
+    gestureRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      axis: "none",
+      pointerId: e.pointerId,
     }
-    dragStartY.current = null
-    setDragOffset(0)
+    // Capture on the original target so a tap on a date still clicks that date.
+    if (e.target instanceof Element) e.target.setPointerCapture(e.pointerId)
+    suppressClickRef.current = false
+    setDragOffsetY(0)
+  }
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const g = gestureRef.current
+    if (g?.pointerId !== e.pointerId) return
+    const dx = e.clientX - g.startX
+    const dy = e.clientY - g.startY
+
+    if (g.axis === "none") {
+      if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
+        g.axis = "y"
+      } else if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy)) {
+        g.axis = "x"
+      }
+    }
+
+    if (g.axis === "y") {
+      setDragOffsetY(Math.max(-64, Math.min(64, dy)))
+    }
+  }
+
+  const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const g = gestureRef.current
+    if (g?.pointerId !== e.pointerId) return
+    const dx = e.clientX - g.startX
+    const dy = e.clientY - g.startY
+
+    if (g.axis !== "none") {
+      suppressClickRef.current = true
+      window.setTimeout(() => {
+        suppressClickRef.current = false
+      }, 60)
+
+      if (g.axis === "y") {
+        if (!expanded && dy > 28) onExpandedChange(true)
+        else if (expanded && dy < -28) onExpandedChange(false)
+      } else if (g.axis === "x") {
+        if (Math.abs(dx) > 40) {
+          if (expanded) shiftMonth(dx < 0 ? 1 : -1)
+          else shiftWeek(dx < 0 ? 1 : -1)
+        }
+      }
+    }
+
+    gestureRef.current = null
+    setDragOffsetY(0)
+  }
+
+  const cancelGesture = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (gestureRef.current?.pointerId !== e.pointerId) return
+    gestureRef.current = null
+    setDragOffsetY(0)
   }
 
   const isSelectedToday = selectedDay === today
   const allDayEntries = selectedEntries.filter((e) => daySegment(e, selectedDay).allDay)
   const timedEntries = selectedEntries.filter((e) => !daySegment(e, selectedDay).allDay)
 
-  // Find index in timedEntries where current time red line belongs
   const nowLineIndex = useMemo(() => {
     if (!isSelectedToday) return -1
     const idx = timedEntries.findIndex(
@@ -247,118 +317,105 @@ export function CalendarView({
     return idx === -1 ? timedEntries.length : idx
   }, [isSelectedToday, timedEntries, selectedDay, nowClock])
 
+  const rowCount = Math.ceil(cells.length / 7)
+  // A pill is 14px tall with a 2px gap. Reserve the date, lunar label and cell padding first.
+  const pillSpace = monthGridHeight / rowCount - (showLunar ? 41 : 27)
+  const maxPills = Math.max(0, Math.min(rowCount <= 5 ? 4 : 3, Math.floor((pillSpace + 2) / 16)))
+
   return (
     <section
       aria-label="日历视图"
-      className="flex size-full flex-col overflow-hidden px-3 pt-[calc(4.1rem+env(safe-area-inset-top))] pb-[calc(5.6rem+env(safe-area-inset-bottom))] sm:px-5"
+      className="flex size-full flex-col overflow-hidden px-2.5 pt-[calc(4.1rem+env(safe-area-inset-top))] pb-[calc(5.6rem+env(safe-area-inset-bottom))] sm:px-5"
     >
       <div className="mx-auto flex size-full w-full max-w-5xl flex-col gap-2.5 overflow-hidden">
-        {/* Month Header & Controls */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-          <div className="flex items-center gap-1.5">
-            <Button
+        {/* Single-Row Clean Month Header */}
+        <div className="flex items-center justify-between gap-2 px-1">
+          <div className="flex items-center gap-1">
+            <button
               type="button"
-              variant="ghost"
-              size="icon-sm"
-              aria-label="上个月"
-              onClick={() => shiftMonth(-1)}
-              className="rounded-full"
+              aria-label={expanded ? "上个月" : "上一周"}
+              onClick={() => (expanded ? shiftMonth(-1) : shiftWeek(-1))}
+              className="grid size-8 place-items-center rounded-full text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
             >
-              <ChevronLeftIcon />
-            </Button>
-            <h1 className="min-w-28 text-center text-base font-bold tracking-tight tabular-nums">
+              <ChevronLeftIcon className="size-4" />
+            </button>
+            <h1 className="min-w-24 text-center text-base font-bold tracking-tight tabular-nums">
               {viewYear}年{viewMonth}月
             </h1>
-            <Button
+            <button
               type="button"
-              variant="ghost"
-              size="icon-sm"
-              aria-label="下个月"
-              onClick={() => shiftMonth(1)}
-              className="rounded-full"
+              aria-label={expanded ? "下个月" : "下一周"}
+              onClick={() => (expanded ? shiftMonth(1) : shiftWeek(1))}
+              className="grid size-8 place-items-center rounded-full text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
             >
-              <ChevronRightIcon />
-            </Button>
+              <ChevronRightIcon className="size-4" />
+            </button>
           </div>
 
           <div className="flex items-center gap-1.5">
-            {(selectedDay !== today ||
-              viewYear !== Number(today.slice(0, 4)) ||
-              viewMonth !== Number(today.slice(5, 7))) && (
-              <Button
+            {selectedDay !== today && (
+              <button
                 type="button"
-                variant="outline"
-                size="xs"
-                onClick={() => {
-                  onSelectDay(today)
-                  setViewYear(Number(today.slice(0, 4)))
-                  setViewMonth(Number(today.slice(5, 7)))
-                }}
-                className="rounded-full px-2.5 text-xs"
+                aria-label="回到今天"
+                onClick={() => onSelectDay(today)}
+                className="h-7 rounded-full border-[0.5px] border-border bg-background/80 px-2.5 text-xs font-semibold text-foreground hover:bg-muted"
               >
                 今
-              </Button>
+              </button>
             )}
-            <Button
+            <button
               type="button"
-              variant={showLunar ? "secondary" : "outline"}
-              size="xs"
+              aria-pressed={showLunar}
               onClick={() => onShowLunarChange(!showLunar)}
-              className="rounded-full px-2.5 text-xs"
+              className={cn(
+                "h-7 rounded-full border-[0.5px] px-2.5 text-xs font-semibold transition-colors",
+                showLunar
+                  ? "border-primary/40 bg-primary/12 text-primary"
+                  : "border-border bg-background/80 text-muted-foreground hover:text-foreground"
+              )}
             >
               农历
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              onClick={() => onExpandedChange(!expanded)}
-              className="rounded-full px-2.5 text-xs"
-            >
-              {expanded ? (
-                <>
-                  <ChevronUpIcon className="size-3.5" />
-                  收起分屏
-                </>
-              ) : (
-                <>
-                  <ChevronDownIcon className="size-3.5" />
-                  展开月历
-                </>
-              )}
-            </Button>
+            </button>
           </div>
         </div>
 
-        {/* Upper Pane: Month Grid (Compact Dots OR Full-Screen Card Flow) */}
+        {/* Pull-Down Expandable Calendar Container (Single-Row Week <-> Full-Month Events) */}
         <div
-          onPointerDown={(e) => {
-            if ((e.target as HTMLElement).closest("button")) return
-            handleDragStart(e.clientY)
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerEnd}
+          onPointerCancel={cancelGesture}
+          onLostPointerCapture={cancelGesture}
+          style={{
+            transform: dragOffsetY ? `translateY(${dragOffsetY * 0.18}px)` : undefined,
           }}
-          onPointerMove={(e) => handleDragMove(e.clientY)}
-          onPointerUp={handleDragEnd}
-          onPointerCancel={handleDragEnd}
           className={cn(
-            "glass-panel-surface flex flex-col overflow-hidden rounded-3xl transition-all duration-300",
+            "glass-panel-surface flex touch-none select-none flex-col overflow-hidden rounded-3xl transition-[flex-grow,transform] duration-200",
             expanded ? "flex-1" : "shrink-0"
           )}
         >
-          {/* Weekday header */}
-          <div className="grid grid-cols-7 border-b-[0.5px] bg-muted/25 px-2 py-1.5 text-center text-[11px] font-semibold text-muted-foreground">
+          {/* Weekday Header */}
+          <div className="grid grid-cols-7 px-1 pt-2 pb-1.5 text-center text-[11px] font-semibold text-muted-foreground">
             {WEEKDAYS.map((wd) => (
               <span key={wd}>{wd}</span>
             ))}
           </div>
 
-          {/* 6x7 Month Grid */}
+          {/* Dates Grid: Single-Row Week (default) OR Borderless Full-Month with Event Pills */}
           <div
+            id="calendar-dates"
+            ref={monthGridRef}
             className={cn(
-              "grid grid-cols-7 px-1.5 py-1.5",
-              expanded ? "flex-1 auto-rows-fr gap-1 overflow-y-auto" : "gap-y-0.5"
+              "grid grid-cols-7 px-1",
+              expanded ? "flex-1 overflow-hidden" : "pb-1"
             )}
+            style={
+              expanded
+                ? { gridTemplateRows: `repeat(${rowCount}, minmax(0, 1fr))` }
+                : undefined
+            }
           >
-            {cells.map((cell) => {
+            {cells.map((cell, idx) => {
               const isSelected = cell.date === selectedDay
               const isToday = cell.date === today
               const info = cellData.get(cell.date)
@@ -367,32 +424,31 @@ export function CalendarView({
               const lunar = showLunar ? getLunarOrHolidayLabel(cell.date) : ""
 
               if (!expanded) {
-                // Compact Split State: Colored Dots
-                const dots = items.slice(0, 3)
-                const hasMore = items.length > 3
+                // Default Compact State: Single-Row Week Strip
+                const hasItems = items.length > 0 || checkedGoals.length > 0
                 return (
                   <button
                     key={cell.date}
                     type="button"
-                    onClick={() => onSelectDay(cell.date)}
+                    onClick={() => {
+                      if (suppressClickRef.current) return
+                      onSelectDay(cell.date)
+                    }}
                     aria-pressed={isSelected}
-                    aria-label={`${cell.date}，${items.length} 项安排`}
+                    aria-label={cell.date}
                     className={cn(
-                      "flex flex-col items-center justify-start gap-0.5 rounded-2xl py-1 transition-colors",
-                      !cell.inMonth && "opacity-35",
-                      isSelected
-                        ? "bg-primary/10"
-                        : "hover:bg-foreground/5"
+                      "flex flex-col items-center justify-center gap-0.5 rounded-2xl py-1.5 transition-colors",
+                      !cell.inMonth && "opacity-40"
                     )}
                   >
                     <span
                       className={cn(
-                        "grid size-7 place-items-center rounded-full text-xs font-semibold tabular-nums",
+                        "grid size-8 place-items-center rounded-full text-sm font-semibold tabular-nums transition-colors",
                         isSelected
                           ? "bg-primary text-primary-foreground shadow-xs"
                           : isToday
                             ? "ring-1 ring-primary text-primary"
-                            : "text-foreground"
+                            : "text-foreground hover:bg-foreground/5"
                       )}
                     >
                       {cell.dayNum}
@@ -402,65 +458,65 @@ export function CalendarView({
                         {lunar}
                       </span>
                     )}
-                    <span className="flex h-2 items-center gap-0.5">
-                      {dots.map((item) => (
+                    <span className="flex h-1.5 items-center justify-center gap-0.5">
+                      {hasItems && (
                         <span
-                          key={item.id}
-                          data-color={item.color || "purple"}
-                          className="size-1.5 rounded-full [background:var(--swatch-fill)]"
+                          className={cn(
+                            "size-1.5 rounded-full",
+                            isSelected ? "bg-primary" : "bg-primary/65"
+                          )}
                         />
-                      ))}
-                      {hasMore && (
-                        <span className="size-1.5 rounded-full bg-muted-foreground/50" />
-                      )}
-                      {checkedGoals.length > 0 && dots.length === 0 && (
-                        <span className="size-1.5 rounded-full bg-primary/70" />
                       )}
                     </span>
                   </button>
                 )
               }
 
-              // Expanded Full-Screen State: Rounded Text Pills
-              const maxPills = 3
-              const pillItems = items.slice(0, maxPills)
-              const overflowCount = Math.max(0, items.length - maxPills)
+              // Pulled-Down Expanded State: Borderless Month Grid with Full-Width Readable Event Pills
+              const isFirstRow = idx < 7
+              const totalPills = items.length + checkedGoals.length
+              const shownPills = totalPills <= maxPills ? totalPills : Math.max(0, Math.min(maxPills, Math.floor((pillSpace - 10) / 16)))
+              const pillItems = items.slice(0, shownPills)
+              const overflowCount = totalPills - shownPills
+
               return (
                 <button
                   key={cell.date}
                   type="button"
                   onClick={() => {
+                    if (suppressClickRef.current) return
                     onSelectDay(cell.date)
                     onExpandedChange(false)
                   }}
-                  aria-label={`${cell.date}，${items.length} 项安排`}
+                  aria-label={cell.date}
+                  aria-pressed={isSelected}
+                  aria-description={totalPills ? `共 ${totalPills} 项安排和打卡` : undefined}
                   className={cn(
-                    "flex min-h-20 flex-col items-stretch justify-start gap-1 overflow-hidden rounded-xl border-[0.5px] border-border/50 bg-background/55 p-1 text-left transition-colors hover:border-primary/40 hover:bg-accent/35",
-                    !cell.inMonth && "opacity-40",
-                    isSelected && "border-primary/60 bg-primary/6"
+                    "flex min-w-0 flex-col items-center justify-start gap-0.5 overflow-hidden px-0.5 py-0.5 transition-colors hover:bg-foreground/4",
+                    !isFirstRow && "border-t-[0.5px] border-border/35",
+                    !cell.inMonth && "opacity-35"
                   )}
                 >
-                  <div className="flex items-center justify-between gap-1 px-0.5">
-                    <span
-                      className={cn(
-                        "grid size-5.5 shrink-0 place-items-center rounded-full text-[11px] font-bold tabular-nums",
-                        isSelected
-                          ? "bg-primary text-primary-foreground"
-                          : isToday
-                            ? "ring-1 ring-primary text-primary"
-                            : "text-foreground"
-                      )}
-                    >
-                      {cell.dayNum}
-                    </span>
-                    {lunar && (
-                      <span className="truncate text-[10px] text-muted-foreground">
-                        {lunar}
-                      </span>
+                  <span
+                    className={cn(
+                      "grid size-5 shrink-0 place-items-center rounded-full text-xs font-semibold tabular-nums",
+                      isSelected
+                        ? "bg-primary text-primary-foreground"
+                        : isToday
+                          ? "ring-1 ring-primary text-primary"
+                          : "text-foreground"
                     )}
-                  </div>
+                  >
+                    {cell.dayNum}
+                  </span>
 
-                  <div className="flex flex-1 flex-col gap-0.5 overflow-hidden">
+                  {showLunar && (
+                    <span className="h-3 w-full shrink-0 truncate text-center text-[9px] leading-3 text-muted-foreground">
+                      {lunar}
+                    </span>
+                  )}
+
+                  <div className="flex w-full min-w-0 flex-1 flex-col gap-0.5">
                     {pillItems.map((item) => {
                       const foreign = Boolean(item.ownerId && item.ownerId !== "self")
                       return (
@@ -468,28 +524,27 @@ export function CalendarView({
                           key={item.id}
                           data-color={item.color || "purple"}
                           className={cn(
-                            "truncate rounded-md px-1.5 py-0.5 text-[10px] leading-tight font-semibold [background:var(--card-bg)] text-(--card-ink)",
+                            "h-3.5 w-full shrink-0 truncate rounded-[4px] px-1 text-left text-[10px] leading-3.5 font-medium [background:var(--card-bg)] text-(--card-ink)",
                             foreign && "border-[0.5px] border-dashed border-(--card-border)",
                             item.done && "line-through opacity-55"
                           )}
                         >
-                          {foreign && item.ownerAvatar ? `${item.ownerAvatar}·` : ""}
-                          {item.title}
+                          {item.demo ? `示例 · ${item.title}` : item.title}
                         </span>
                       )
                     })}
-                    {checkedGoals.slice(0, 1).map((g) => (
+                    {checkedGoals.slice(0, Math.max(0, shownPills - pillItems.length)).map((g) => (
                       <span
                         key={g.id}
                         data-color={g.color || "green"}
-                        className="truncate rounded-md border-[0.5px] border-(--card-border) px-1.5 py-0.5 text-[10px] leading-tight font-semibold text-(--card-accent)"
+                        className="h-3.5 w-full shrink-0 truncate px-1 text-left text-[10px] leading-3.5 font-medium text-(--card-accent)"
                       >
-                        ✓ {g.title}
+                        ✓{g.title}
                       </span>
                     ))}
                     {overflowCount > 0 && (
-                      <span className="px-1 text-[10px] font-semibold text-muted-foreground tabular-nums">
-                        +{overflowCount}
+                      <span className="h-2.5 w-full shrink-0 px-0.5 text-center text-[9px] leading-2.5 font-semibold text-muted-foreground tabular-nums">
+                        {shownPills ? `+${overflowCount}` : `${overflowCount} 项`}
                       </span>
                     )}
                   </div>
@@ -498,61 +553,49 @@ export function CalendarView({
             })}
           </div>
 
-          {/* Interactive Drag Handle */}
+          {/* Drag Handle Pill */}
           <button
             type="button"
-            aria-label={expanded ? "上拉收起月历" : "下拉展开整月视图"}
-            onPointerDown={(e) => {
-              e.stopPropagation()
-              handleDragStart(e.clientY)
+            aria-expanded={expanded}
+            aria-controls="calendar-dates"
+            onClick={(event) => {
+              if (event.detail && suppressClickRef.current) return
+              onExpandedChange(!expanded)
             }}
-            onClick={() => onExpandedChange(!expanded)}
-            className="flex h-6 w-full cursor-ns-resize items-center justify-center border-t-[0.5px] border-border/50 bg-muted/20 hover:bg-muted/40"
+            className="flex h-6 w-full shrink-0 cursor-ns-resize items-center justify-center gap-1 text-[11px] font-medium text-muted-foreground hover:bg-muted/40 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
           >
-            <span className="h-1 w-10 rounded-full bg-muted-foreground/35" />
+            {expanded ? <ChevronUpIcon className="size-3" /> : <ChevronDownIcon className="size-3" />}
+            {expanded ? "收起月历" : "展开月历"}
           </button>
         </div>
 
-        {/* Lower Pane: Selected Day Timeline (visible in Compact Split State) */}
+        {/* Lower Pane: Selected Day Timeline (Spacious under Single-Row Week Strip) */}
         {!expanded && (
-          <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
+          <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden px-0.5">
             <div className="flex items-center justify-between px-1">
-              <div className="flex items-center gap-2">
-                <h2 className="text-sm font-bold tracking-tight text-foreground">
-                  {isSelectedToday
-                    ? `今天 · ${displayDate(selectedDay, false, refYear)}`
-                    : displayDate(selectedDay, true, refYear)}
-                </h2>
-                <Badge variant="secondary" className="tabular-nums">
+              <h2 className="text-sm font-bold tracking-tight text-foreground">
+                {isSelectedToday
+                  ? `今天 · ${displayDate(selectedDay, false, refYear)}`
+                  : displayDate(selectedDay, true, refYear)}
+              </h2>
+              {selectedEntries.length > 0 && (
+                <span className="text-xs font-medium text-muted-foreground tabular-nums">
                   {selectedEntries.length} 项
-                </Badge>
-              </div>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                onClick={() => onNewEntry(selectedDay)}
-                className="rounded-full px-2.5 text-xs"
-              >
-                <PlusIcon className="size-3.5" />
-                添一条
-              </Button>
+                </span>
+              )}
             </div>
 
             <div className="flex-1 overflow-y-auto overscroll-contain pr-0.5 pb-2">
               <div className="flex flex-col gap-2">
-                {/* Active Goals Quick Check-in Strip for Selected Day */}
                 {selectedDayGoals.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border-[0.5px] border-border/60 bg-muted/25 px-3 py-2">
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-muted-foreground">
-                      <TargetIcon className="size-3.5 text-primary" />
-                      目标打卡
-                    </span>
+                  <div className="flex flex-wrap items-center gap-1.5 pb-0.5">
                     {selectedDayGoals.map(({ goal, checked }) => (
                       <button
                         key={goal.id}
                         type="button"
                         data-color={goal.color || "purple"}
+                        aria-pressed={checked}
+                        title={checked ? "撤销打卡" : goal.ruleType === "total_duration" ? "记录时长" : "打卡"}
                         onClick={() => onQuickCheckIn(goal.id, selectedDay)}
                         className={cn(
                           "inline-flex items-center gap-1 rounded-full border-[0.5px] px-2.5 py-1 text-xs font-semibold transition-colors",
@@ -574,27 +617,16 @@ export function CalendarView({
                 )}
 
                 {selectedEntries.length === 0 ? (
-                  <Empty className="glass-pill-surface rounded-2xl border-[0.5px] py-8">
+                  <Empty className="glass-pill-surface rounded-2xl border-[0.5px] py-10">
                     <EmptyHeader>
                       <EmptyMedia variant="icon">
                         <SparklesIcon />
                       </EmptyMedia>
-                      <EmptyTitle>这一天还没有安排</EmptyTitle>
+                      <EmptyTitle>暂无安排</EmptyTitle>
                     </EmptyHeader>
-                    <EmptyContent>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => onNewEntry(selectedDay)}
-                      >
-                        <PlusIcon data-icon="inline-start" />
-                        新建安排
-                      </Button>
-                    </EmptyContent>
                   </Empty>
                 ) : (
                   <>
-                    {/* All-Day Entries */}
                     {allDayEntries.map((entry) => (
                       <TimelineEntryRow
                         key={entry.id}
@@ -606,7 +638,6 @@ export function CalendarView({
                       />
                     ))}
 
-                    {/* Timed Entries with Current-Time Red Line Indicator */}
                     {timedEntries.map((entry, idx) => (
                       <div key={entry.id} className="flex flex-col gap-2">
                         {isSelectedToday && nowLineIndex === idx && (
@@ -682,7 +713,6 @@ function TimelineEntryRow({
         entry.done && "opacity-60"
       )}
     >
-      {/* Left time column */}
       <div className="flex w-13 shrink-0 flex-col items-end text-[11px] font-semibold text-(--card-ink)/75 tabular-nums">
         {seg.allDay ? (
           <span>全天</span>
@@ -694,13 +724,11 @@ function TimelineEntryRow({
         )}
       </div>
 
-      {/* Accent vertical bar */}
       <span
         aria-hidden="true"
         className="h-9 w-1 shrink-0 rounded-full [background:var(--swatch-fill)]"
       />
 
-      {/* Main content */}
       <button
         type="button"
         onClick={() => onOpenDetail(entry.id)}
@@ -718,6 +746,7 @@ function TimelineEntryRow({
           {milestone && (
             <FlagIcon className="size-3.5 shrink-0 text-(--card-accent)" />
           )}
+          {entry.demo && <span className="shrink-0 rounded-full bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground">示例</span>}
           {isForeign && entry.ownerName && (
             <span className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full bg-card px-1.5 py-0.5 text-[10px] font-bold text-muted-foreground">
               <span>{entry.ownerAvatar || entry.ownerName.slice(0, 1)}</span>
@@ -750,7 +779,6 @@ function TimelineEntryRow({
         </div>
       </button>
 
-      {/* Checkbox for tasks/events (hidden for notices & foreign read-only entries) */}
       {entry.kind !== "notice" && !isForeign && (
         <Checkbox
           checked={entry.done}

@@ -19,6 +19,7 @@ import {
   saveSchedule,
   SCHEMA_VERSION,
   STORAGE_KEY,
+  updateSchedule,
   validateEntry,
 } from '../src/data/repository.js';
 
@@ -221,4 +222,32 @@ test('损坏或未知版本数据不被覆盖，非法导入被拒绝', () => {
   assert.throws(() => normalizeSchedule({ schemaVersion: 99, entries: [] }));
   const schedule = normalizeSchedule({ entries: [entry({ kind: 'task', linkId: 'missing' })] });
   assert.equal(schedule.entries[0].linkId, '');
+});
+
+test('等待存储锁的各次保存基于最新日程，保留其他窗口的变更', async () => {
+  const stored = new Map([[STORAGE_KEY, JSON.stringify({ entries: [] })]]);
+  const storage = { getItem: (key) => stored.get(key), setItem: (key, value) => stored.set(key, value) };
+  const pending = [];
+  const locks = {
+    request: (key, apply) => {
+      assert.equal(key, STORAGE_KEY);
+      return new Promise((resolve) => pending.push(() => resolve(apply())));
+    },
+  };
+
+  const first = updateSchedule(today, (current) => ({
+    ...current,
+    theme: 'dark',
+    entries: [...current.entries, entry({ id: 'window-a' })],
+  }), storage, locks);
+  const second = updateSchedule(today, (current) => ({
+    ...current,
+    entries: [...current.entries, entry({ id: 'window-b' })],
+  }), storage, locks);
+  pending.forEach((apply) => apply());
+  await Promise.all([first, second]);
+
+  const saved = loadSchedule(today, storage);
+  assert.equal(saved.theme, 'dark');
+  assert.deepEqual(saved.entries.map((item) => item.id), ['window-a', 'window-b']);
 });

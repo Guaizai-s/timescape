@@ -186,6 +186,14 @@ export function saveSchedule(data, storage = globalThis.localStorage) {
   return normalized;
 }
 
+export async function updateSchedule(today, update, storage = globalThis.localStorage, locks = globalThis.navigator?.locks) {
+  const apply = () => {
+    const next = update(loadSchedule(today, storage));
+    return next ? saveSchedule(next, storage) : null;
+  };
+  return locks ? locks.request(STORAGE_KEY, apply) : apply();
+}
+
 export function entriesOnDate(entries, date) {
   const day = entryInterval({ date, endDate: date, allDay: true });
   return entries.filter((entry) => {

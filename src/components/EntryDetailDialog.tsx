@@ -119,6 +119,7 @@ export function EntryDetailDialog({
               <KindIcon data-icon="inline-start" />
               {KIND_META[entry.kind].label}
             </Badge>
+            {entry.demo && <Badge variant="outline">示例</Badge>}
             {milestone && (
               <Badge variant="secondary" className="bg-primary/12 text-primary">
                 <FlagIcon data-icon="inline-start" />

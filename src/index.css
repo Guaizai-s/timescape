@@ -231,15 +231,22 @@
    Semantic Zoom Schedule Map Canvas Styles
    ========================================================= */
 .schedule-map {
+  --map-toolbar-extra-space: max(0px, calc(env(safe-area-inset-top) - 0.65rem));
   width: 100%;
-  height: 100dvh;
+  height: calc(100dvh - var(--map-toolbar-extra-space));
   position: relative;
+  top: var(--map-toolbar-extra-space);
   overflow: hidden;
   touch-action: none;
   overscroll-behavior: contain;
   user-select: none;
   cursor: grab;
   isolation: isolate;
+}
+@media (width < 40rem) {
+  .schedule-map {
+    --map-toolbar-extra-space: calc(40px + max(0px, env(safe-area-inset-top) - 0.65rem));
+  }
 }
 .schedule-map.is-panning,
 .schedule-map.is-panning button {

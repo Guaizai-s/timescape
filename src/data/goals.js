@@ -171,13 +171,22 @@ export function ruleLabel(goal) {
   return `累计打卡 ${goal.targetValue} 次`;
 }
 
+export function reconcileGoalCompletion(goal, checkIns, today = dateKey(), now = new Date().toISOString()) {
+  if (goal.status === 'archived') return goal;
+  const achieved = computeGoalStats(goal, checkIns, today).achieved;
+  if (goal.status === 'active' && achieved) return { ...goal, status: 'completed', completedAt: now };
+  if (goal.status === 'completed' && !achieved) return { ...goal, status: 'active', completedAt: '' };
+  return goal;
+}
+
 /** Flip active goals that meet their rule to completed. Returns ids that changed. */
 export function applyGoalAutoCompletion(goals, checkIns, today = dateKey(), now = new Date().toISOString()) {
   const completed = [];
   const next = goals.map((goal) => {
-    if (goal.status !== 'active' || !computeGoalStats(goal, checkIns, today).achieved) return goal;
-    completed.push(goal.id);
-    return { ...goal, status: 'completed', completedAt: now };
+    if (goal.status !== 'active') return goal;
+    const updated = reconcileGoalCompletion(goal, checkIns, today, now);
+    if (updated.status === 'completed') completed.push(goal.id);
+    return updated;
   });
   return { goals: next, completed };
 }

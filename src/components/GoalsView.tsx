@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useMemo } from "react"
 import { cn } from "cn"
 import {
   AwardIcon,
@@ -22,25 +22,17 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog"
-import {
   Empty,
   EmptyContent,
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty"
-import { Field, FieldLabel } from "@/components/ui/field"
-import { Input } from "@/components/ui/input"
 import { Progress } from "@/components/ui/progress"
 import {
   computeGoalStats,
   formatDuration,
+  goalActiveOn,
   recentDays,
   ruleLabel,
 } from "@/data/goals.js"
@@ -58,7 +50,8 @@ interface GoalsViewProps {
   allEntries: ScheduleEntry[]
   onNewGoal: () => void
   onEditGoal: (goal: Goal) => void
-  onToggleCheckIn: (goalId: string, date: string, note?: string, value?: number) => void
+  onToggleCheckIn: (goalId: string, date: string) => void
+  onDetailedCheckIn: (goalId: string, date: string) => void
   onRestartGoal: (goalId: string) => void
 }
 
@@ -69,16 +62,12 @@ export function GoalsView({
   onNewGoal,
   onEditGoal,
   onToggleCheckIn,
+  onDetailedCheckIn,
   onRestartGoal,
 }: GoalsViewProps) {
   const today = dateKey()
   const refYear = today.slice(0, 4)
   const heatmapDays = useMemo(() => recentDays(today, 28), [today])
-
-  const [checkInDialogGoal, setCheckInDialogGoal] = useState<Goal | null>(null)
-  const [checkInDate, setCheckInDate] = useState(today)
-  const [checkInNote, setCheckInNote] = useState("")
-  const [checkInValue, setCheckInValue] = useState("")
 
   const entryById = useMemo(
     () => new Map(allEntries.map((e) => [e.id, e])),
@@ -91,20 +80,6 @@ export function GoalsView({
   const todayCheckedCount = activeGoals.filter(
     (g) => computeGoalStats(g, checkIns, today).checkedToday
   ).length
-
-  const openDetailedCheckIn = (goal: Goal, date = today) => {
-    const existing = checkIns.find((c) => c.goalId === goal.id && c.date === date)
-    setCheckInDialogGoal(goal)
-    setCheckInDate(date)
-    setCheckInNote(existing?.note || "")
-    setCheckInValue(
-      existing?.value !== undefined
-        ? String(existing.value)
-        : goal.ruleType === "total_duration"
-          ? "30"
-          : ""
-    )
-  }
 
   return (
     <section
@@ -171,6 +146,8 @@ export function GoalsView({
           <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
             {activeGoals.map((goal) => {
               const stats = computeGoalStats(goal, checkIns, today)
+              const canCheckToday = goalActiveOn(goal, today)
+              const latestCheckInDay = goal.deadlineDate && goal.deadlineDate < today ? goal.deadlineDate : today
               const Icon = GOAL_ICON_META[goal.icon || "target"].icon
               const linked = goal.linkedEntryId
                 ? entryById.get(goal.linkedEntryId)
@@ -306,20 +283,21 @@ export function GoalsView({
                       <div className="grid grid-cols-14 gap-1">
                         {heatmapDays.map((day) => {
                           const done = dateSet.has(day)
-                          const isFuture = day > today
+                          const canCheckIn = day <= today && goalActiveOn(goal, day)
                           return (
                             <button
                               key={day}
                               type="button"
-                              disabled={isFuture}
-                              title={`${day}${done ? "（已打卡）" : "（未打卡）"}`}
+                              disabled={!canCheckIn}
+                              title={`${day}${!canCheckIn ? "（超出目标有效期）" : done ? "（已打卡）" : "（未打卡）"}`}
                               onClick={() => onToggleCheckIn(goal.id, day)}
                               className={cn(
                                 "h-4 rounded-sm border-[0.5px] transition-all",
                                 done
                                   ? "border-(--card-accent) [background:var(--swatch-fill)]"
                                   : "border-(--card-border)/60 bg-card/65 hover:border-(--card-accent)",
-                                day === today && "ring-1 ring-foreground/50"
+                                day === today && "ring-1 ring-foreground/50",
+                                !canCheckIn && "opacity-35"
                               )}
                             />
                           )
@@ -333,17 +311,12 @@ export function GoalsView({
                         type="button"
                         size="sm"
                         variant={stats.checkedToday ? "outline" : "default"}
-                        onClick={() => {
-                          if (goal.ruleType === "total_duration" && !stats.checkedToday) {
-                            openDetailedCheckIn(goal, today)
-                          } else {
-                            onToggleCheckIn(goal.id, today)
-                          }
-                        }}
+                        disabled={!canCheckToday}
+                        onClick={() => onToggleCheckIn(goal.id, today)}
                         className="flex-1 rounded-full"
                       >
                         <CheckCircle2Icon data-icon="inline-start" />
-                        {stats.checkedToday
+                        {!canCheckToday ? "今天不在目标有效期" : stats.checkedToday
                           ? "今日已打卡（点击撤销）"
                           : goal.ruleType === "total_duration"
                             ? "记录今日时长"
@@ -353,7 +326,8 @@ export function GoalsView({
                         type="button"
                         size="sm"
                         variant="outline"
-                        onClick={() => openDetailedCheckIn(goal, today)}
+                        disabled={latestCheckInDay < goal.startDate}
+                        onClick={() => onDetailedCheckIn(goal.id, latestCheckInDay)}
                         className="rounded-full bg-card/85 px-3"
                       >
                         <CalendarPlusIcon data-icon="inline-start" />
@@ -385,7 +359,7 @@ export function GoalsView({
                 const stats = computeGoalStats(goal, checkIns, today)
                 const Icon = GOAL_ICON_META[goal.icon || "target"].icon
                 const completedDay = goal.completedAt
-                  ? goal.completedAt.slice(0, 10)
+                  ? dateKey(new Date(goal.completedAt))
                   : ""
                 return (
                   <Card
@@ -416,7 +390,7 @@ export function GoalsView({
                           : `${ruleLabel(goal)} · 累计 ${stats.total} 次 · 最长连续 ${stats.longestStreak} 天`}
                       </CardDescription>
                     </CardHeader>
-                    <CardContent className="flex items-center justify-between gap-2 pt-0">
+                    <CardContent className="flex flex-wrap items-center gap-2 pt-0">
                       <Button
                         type="button"
                         variant="outline"
@@ -427,12 +401,18 @@ export function GoalsView({
                         <RotateCcwIcon data-icon="inline-start" />
                         重启新周期
                       </Button>
+                      {stats.dates.length > 0 && (
+                        <Button type="button" variant="ghost" size="xs" className="rounded-full"
+                          onClick={() => onDetailedCheckIn(goal.id, stats.dates[stats.dates.length - 1])}>
+                          打卡记录
+                        </Button>
+                      )}
                       <Button
                         type="button"
                         variant="ghost"
                         size="xs"
                         onClick={() => onEditGoal(goal)}
-                        className="rounded-full"
+                        className="ml-auto rounded-full"
                       >
                         管理
                       </Button>
@@ -445,109 +425,6 @@ export function GoalsView({
         )}
       </div>
 
-      {/* Retroactive / Detailed Check-in Dialog */}
-      <Dialog
-        open={Boolean(checkInDialogGoal)}
-        onOpenChange={(open) => {
-          if (!open) setCheckInDialogGoal(null)
-        }}
-      >
-        <DialogContent className="glass-panel-surface rounded-3xl p-5 sm:max-w-sm">
-          <DialogHeader>
-            <DialogTitle className="text-sm font-bold">
-              打卡记录 · {checkInDialogGoal?.title}
-            </DialogTitle>
-          </DialogHeader>
-          <div className="flex flex-col gap-3">
-            <Field>
-              <FieldLabel htmlFor="ci-date">打卡日期（可补卡）</FieldLabel>
-              <Input
-                id="ci-date"
-                type="date"
-                max={today}
-                value={checkInDate}
-                onChange={(e) => setCheckInDate(e.target.value)}
-                className="bg-background/80 tabular-nums"
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="ci-value">
-                {checkInDialogGoal?.ruleType === "total_duration"
-                  ? "本次投入时长（分钟）"
-                  : "量化数值（选填，如分钟/题数）"}
-              </FieldLabel>
-              <Input
-                id="ci-value"
-                type="number"
-                min={0}
-                value={checkInValue}
-                onChange={(e) => setCheckInValue(e.target.value)}
-                placeholder="例如：45"
-                className="bg-background/80 tabular-nums"
-              />
-              {checkInDialogGoal?.ruleType === "total_duration" && (
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  {[15, 30, 45, 60, 90, 120].map((mins) => (
-                    <button
-                      key={mins}
-                      type="button"
-                      onClick={() => setCheckInValue(String(mins))}
-                      className={cn(
-                        "rounded-full px-2.5 py-0.5 text-[11px] font-medium tabular-nums transition-colors",
-                        checkInValue === String(mins)
-                          ? "bg-primary text-primary-foreground"
-                          : "bg-muted text-muted-foreground hover:text-foreground"
-                      )}
-                    >
-                      {mins}分
-                    </button>
-                  ))}
-                </div>
-              )}
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="ci-note">打卡备注（选填）</FieldLabel>
-              <Input
-                id="ci-note"
-                value={checkInNote}
-                onChange={(e) => setCheckInNote(e.target.value)}
-                maxLength={120}
-                placeholder="例如：完成 2024 年 6 月真题阅读"
-                className="bg-background/80"
-              />
-            </Field>
-          </div>
-          <DialogFooter className="-mx-5 -mb-5 flex-row justify-end gap-2 rounded-b-3xl border-t-[0.5px] bg-muted/40 px-5 py-3">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="rounded-full"
-              onClick={() => setCheckInDialogGoal(null)}
-            >
-              取消
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              className="rounded-full px-5"
-              onClick={() => {
-                if (!checkInDialogGoal || !checkInDate) return
-                const parsedVal = checkInValue.trim() ? Number(checkInValue) : undefined
-                onToggleCheckIn(
-                  checkInDialogGoal.id,
-                  checkInDate,
-                  checkInNote.trim(),
-                  Number.isFinite(parsedVal) ? parsedVal : undefined
-                )
-                setCheckInDialogGoal(null)
-              }}
-            >
-              保存打卡
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </section>
   )
 }

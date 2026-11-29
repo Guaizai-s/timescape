@@ -77,6 +77,7 @@ interface EntryEditorDialogProps {
   open: boolean
   editingEntry: ScheduleEntry | null
   defaultDate: string
+  defaultKind: EntryKind
   allEntries: ScheduleEntry[]
   onOpenChange: (open: boolean) => void
   onSave: (entry: ScheduleEntry, isEdit: boolean) => void
@@ -93,6 +94,7 @@ export function EntryEditorDialog({
   open,
   editingEntry,
   defaultDate,
+  defaultKind,
   allEntries,
   onOpenChange,
   onSave,
@@ -151,7 +153,7 @@ export function EntryEditorDialog({
     } else {
       const initialDate = isDateKey(defaultDate) ? defaultDate : dateKey()
       setTitle("")
-      setKind("event")
+      setKind(defaultKind)
       setIsMilestone(false)
       setCategory("备考")
       setColor("purple")
@@ -166,7 +168,7 @@ export function EntryEditorDialog({
       setNote("")
       setSubtasks([])
     }
-  }, [open, editingEntry, defaultDate])
+  }, [open, editingEntry, defaultDate, defaultKind])
 
   const today = dateKey()
   const refYear = today.slice(0, 4)

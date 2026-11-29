@@ -15,6 +15,7 @@ import {
   getYearOverviewPxPerDay,
   getZoomLevel,
   layoutSchedule,
+  mapEntryTitle,
 } from './layout.js';
 
 const MIN_PX_PER_DAY = 0.45;
@@ -214,9 +215,10 @@ export class ScheduleMap {
   }
 
   resetCrossYearCamera(animate = false) {
-    const target = this.computeCrossYearTarget(dateKey());
+    const today = dateKey();
+    const target = this.computeCrossYearTarget(today);
     if (animate && this.camera) {
-      this.flyTo(target);
+      this.flyTo({ ...target, selectedDate: today });
       return;
     }
     this.cancelFly();
@@ -243,7 +245,7 @@ export class ScheduleMap {
     }
   }
 
-  flyTo({ day, pxPerDay, scrollY }, duration = 250) {
+  flyTo({ day, pxPerDay, scrollY, selectedDate }, duration = 250) {
     if (!this.camera) {
       this.camera = {
         day: day ?? dayNumber(dateKey()) + 0.5,
@@ -256,6 +258,7 @@ export class ScheduleMap {
 
     const prefersReduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     const targetDay = clamp(day ?? this.camera.day, MIN_DAY, MAX_DAY);
+    const focusDate = selectedDate ?? dateFromDay(Math.floor(targetDay));
     const targetPx = clamp(pxPerDay ?? this.camera.pxPerDay, MIN_PX_PER_DAY, MAX_PX_PER_DAY);
     const targetScrollY = scrollY ?? this.camera.scrollY;
 
@@ -264,7 +267,7 @@ export class ScheduleMap {
       this.camera.day = targetDay;
       this.camera.pxPerDay = targetPx;
       this.camera.scrollY = targetScrollY;
-      this.onDateChange(dateFromDay(Math.floor(targetDay)));
+      this.onDateChange(focusDate);
       this.queueRender();
       return;
     }
@@ -286,7 +289,7 @@ export class ScheduleMap {
         this.flyFrame = requestAnimationFrame(step);
       } else {
         this.flyFrame = 0;
-        this.onDateChange(dateFromDay(Math.floor(targetDay)));
+        this.onDateChange(focusDate);
       }
     };
     this.flyFrame = requestAnimationFrame(step);
@@ -991,11 +994,12 @@ export class ScheduleMap {
       ? '考试或比赛'
       : ({ event: '日程', task: entry.done ? '已完成待办' : '待办', notice: '仅知晓' }[entry.kind] || '日程');
     const ownerNote = foreign && entry.ownerName ? `，${entry.ownerName}` : '';
-    const aria = `${entry.title}，${kindLabel}，${entry.date}${ownerNote}`;
+    const title = mapEntryTitle(entry);
+    const aria = `${title}，${kindLabel}，${entry.date}${ownerNote}`;
     if (btn.getAttribute('aria-label') !== aria) btn.setAttribute('aria-label', aria);
     const titleTip = foreign && entry.ownerName
-      ? `${entry.title} (${entry.date} · ${entry.ownerName})`
-      : `${entry.title} (${entry.date})`;
+      ? `${title} (${entry.date} · ${entry.ownerName})`
+      : `${title} (${entry.date})`;
     if (btn.title !== titleTip) btn.title = titleTip;
 
     const ownerBadge = btn.querySelector('.map-owner-badge');
@@ -1013,7 +1017,7 @@ export class ScheduleMap {
       btn.style.width = `${width}px`;
       const inline = btn.querySelector('.year-bar-inline-label');
       const side = btn.querySelector('.year-bar-side-label');
-      const text = `${entry.title} ${node.shortDate}`;
+      const text = `${title} ${node.shortDate}`;
       if (node.labelPlacement === 'inside') {
         setText(inline, text);
         inline.hidden = false;
@@ -1031,13 +1035,13 @@ export class ScheduleMap {
     btn.style.width = `${width}px`;
 
     if (node.displayMode === 'quarter-tag') {
-      setText(btn.querySelector('.quarter-tag-title'), entry.title);
+      setText(btn.querySelector('.quarter-tag-title'), title);
       setText(btn.querySelector('.quarter-tag-meta'), `${node.shortDate} ${node.countdown.shortLabel}`);
       return;
     }
 
     if (node.displayMode === 'capsule') {
-      setText(btn.querySelector('.capsule-title'), entry.title);
+      setText(btn.querySelector('.capsule-title'), title);
       return;
     }
 
@@ -1054,7 +1058,7 @@ export class ScheduleMap {
       icon.dataset.iconKey = nextIconKey;
       icon.innerHTML = VECTOR_ICONS[nextIconKey];
     }
-    setText(btn.querySelector('.map-node-title'), entry.title);
+    setText(btn.querySelector('.map-node-title'), title);
 
     const pill = btn.querySelector('.map-countdown-pill');
     if (node.isMilestone) {

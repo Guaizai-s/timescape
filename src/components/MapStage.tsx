@@ -80,9 +80,24 @@ export const MapStage = forwardRef<MapStageHandle, MapStageProps>(function MapSt
 
         <div
           role="group"
-          aria-label="地图缩放"
-          className="fixed right-3.5 bottom-[calc(5.5rem+env(safe-area-inset-bottom))] z-20 flex flex-col gap-2"
+          aria-label="地图操作"
+          className="fixed right-3.5 bottom-[calc(5.5rem+env(safe-area-inset-bottom))] z-20 flex touch-manipulation flex-col gap-2"
         >
+          <Button type="button" variant="outline" size="icon" aria-label="回到今天"
+            className="glass-pill-surface size-9 rounded-full text-[11px]"
+            onPointerUp={(event) => {
+              if (event.pointerType !== "touch") return
+              const bounds = event.currentTarget.getBoundingClientRect()
+              if (event.clientX >= bounds.left && event.clientX <= bounds.right &&
+                event.clientY >= bounds.top && event.clientY <= bounds.bottom) mapRef.current?.goToday()
+            }}
+            onClick={(event) => {
+              // A touch after panning can deliver pointerup without a click.
+              if (event.detail && "pointerType" in event.nativeEvent && event.nativeEvent.pointerType === "touch") return
+              mapRef.current?.goToday()
+            }}>
+            今天
+          </Button>
           <Tooltip>
             <TooltipTrigger
               render={

@@ -22,28 +22,31 @@ import {
 } from "@/components/ui/tooltip"
 import { AllView } from "@/components/AllView"
 import { CalendarView } from "@/components/CalendarView"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EntryDetailDialog } from "@/components/EntryDetailDialog"
 import { EntryEditorDialog } from "@/components/EntryEditorDialog"
+import { GoalCheckInDialog } from "@/components/GoalCheckInDialog"
 import { GoalEditorDialog } from "@/components/GoalEditorDialog"
 import { GoalsView } from "@/components/GoalsView"
 import { MapStage, type MapStageHandle } from "@/components/MapStage"
 import { SettingsDialog } from "@/components/SettingsDialog"
 import { SpaceSwitcher, type MemberFilter } from "@/components/SpaceSwitcher"
-import { applyGoalAutoCompletion } from "@/data/goals.js"
+import { goalActiveOn, reconcileGoalCompletion } from "@/data/goals.js"
 import {
   loadSchedule,
   normalizeEntry,
   normalizeSchedule,
-  saveSchedule,
   STORAGE_KEY,
+  updateSchedule,
 } from "@/data/repository.js"
 import {
   DEMO_SHARED_SPACE_ID,
   getSharedDemoEntries,
   PERSONAL_SPACE_ID,
 } from "@/data/shared"
-import { dateKey, exampleEntries } from "@/schedule.js"
+import { dateKey, exampleEntries, isDateKey } from "@/schedule.js"
 import type {
+  EntryKind,
   FilterKind,
   Goal,
   GoalCheckIn,
@@ -64,23 +67,39 @@ function makeId(prefix = "sub") {
   return `${prefix}-${crypto.randomUUID().slice(0, 8)}`
 }
 
+function mergeEditedFields<T extends object>(current: T, original: T | null, edited: T): T {
+  if (!original) return edited
+  const merged = { ...current }
+  for (const key of Object.keys(edited) as (keyof T)[]) {
+    const before = original[key]
+    const after = edited[key]
+    if (Object.is(before, after)) continue
+    if (Array.isArray(before) && Array.isArray(after) && JSON.stringify(before) === JSON.stringify(after)) continue
+    merged[key] = after
+  }
+  return merged
+}
+
 export function App() {
   const initialLoad = useMemo(() => {
     try {
       return {
         data: loadSchedule(dateKey()) as ScheduleData,
         readError: false,
+        firstRun: localStorage.getItem(STORAGE_KEY) === null,
       }
     } catch {
       return {
         data: normalizeSchedule({ entries: [], theme: "system" }) as ScheduleData,
         readError: true,
+        firstRun: false,
       }
     }
   }, [])
 
   const [data, setData] = useState<ScheduleData>(initialLoad.data)
-  const [storageReadError] = useState<boolean>(initialLoad.readError)
+  const [storageReadError, setStorageReadError] = useState(initialLoad.readError)
+  const [welcomeOpen, setWelcomeOpen] = useState(initialLoad.firstRun)
 
   const [tab, setTab] = useState<ViewTab>("map")
   const [selectedDay, setSelectedDay] = useState<string>(() => dateKey())
@@ -98,11 +117,28 @@ export function App() {
   const [editorOpen, setEditorOpen] = useState<boolean>(false)
   const [editingEntry, setEditingEntry] = useState<ScheduleEntry | null>(null)
   const [editorDefaultDate, setEditorDefaultDate] = useState<string>(() => dateKey())
+  const [editorDefaultKind, setEditorDefaultKind] = useState<EntryKind>("event")
 
   const [goalEditorOpen, setGoalEditorOpen] = useState<boolean>(false)
   const [editingGoal, setEditingGoal] = useState<Goal | null>(null)
+  const [checkInEditor, setCheckInEditor] = useState<{ goalId: string; date: string } | null>(null)
 
   const mapRef = useRef<MapStageHandle>(null)
+
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (event.storageArea !== localStorage || (event.key !== STORAGE_KEY && event.key !== null)) return
+      try {
+        setData(loadSchedule(dateKey()) as ScheduleData)
+        setStorageReadError(false)
+        if (localStorage.getItem(STORAGE_KEY) !== null) setWelcomeOpen(false)
+      } catch {
+        setStorageReadError(true)
+      }
+    }
+    window.addEventListener("storage", sync)
+    return () => window.removeEventListener("storage", sync)
+  }, [])
 
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)")
@@ -137,13 +173,14 @@ export function App() {
     return combined
   }, [data.entries, spaceId, memberFilter])
 
-  const persist = (next: ScheduleData): boolean => {
+  const persist = async (update: (current: ScheduleData) => ScheduleData | null): Promise<boolean> => {
     if (storageReadError) {
       toast.error("现有存储存在读取异常，请先导出备份后再试。")
       return false
     }
     try {
-      const saved = saveSchedule(next) as ScheduleData
+      const saved = await updateSchedule(dateKey(), update) as ScheduleData | null
+      if (!saved) return false
       setData(saved)
       return true
     } catch {
@@ -162,79 +199,68 @@ export function App() {
     mapRef.current?.setPresetLevel(level)
   }
 
-  const handleToggleDone = (entry: ScheduleEntry) => {
+  const handleToggleDone = async (entry: ScheduleEntry) => {
     if (entry.readOnly || (entry.ownerId && entry.ownerId !== "self")) return
     const previousDone = entry.done
     const nextDone = !previousDone
-    const updated = data.entries.map((item) =>
-      item.id === entry.id ? { ...item, done: nextDone } : item
-    )
-    if (!persist({ ...data, entries: updated })) return
+    if (!(await persist((current) => ({
+      ...current,
+      entries: current.entries.map((item) => item.id === entry.id ? { ...item, done: nextDone } : item),
+    })))) return
 
     toast(nextDone ? `已完成「${entry.title}」` : `已恢复「${entry.title}」`, {
       action: {
         label: "撤销",
-        onClick: () => {
-          setData((curr) => {
-            const restored = {
-              ...curr,
-              entries: curr.entries.map((item) =>
-                item.id === entry.id ? { ...item, done: previousDone } : item
-              ),
-            }
-            try {
-              return saveSchedule(restored) as ScheduleData
-            } catch {
-              return curr
-            }
-          })
-        },
+        onClick: () => persist((current) => ({
+          ...current,
+          entries: current.entries.map((item) => item.id === entry.id ? { ...item, done: previousDone } : item),
+        })),
       },
     })
   }
 
   const handleToggleSubtask = (entryId: string, subtaskId: string) => {
-    const updated = data.entries.map((item) => {
-      if (item.id !== entryId) return item
-      return {
+    const subtask = data.entries.find((item) => item.id === entryId)?.subtasks?.find((item) => item.id === subtaskId)
+    if (!subtask) return
+    void persist((current) => ({
+      ...current,
+      entries: current.entries.map((item) => item.id === entryId ? {
         ...item,
-        subtasks: (item.subtasks || []).map((s) =>
-          s.id === subtaskId ? { ...s, done: !s.done } : s
-        ),
-      }
-    })
-    persist({ ...data, entries: updated })
+        subtasks: (item.subtasks || []).map((s) => s.id === subtaskId ? { ...s, done: !subtask.done } : s),
+      } : item),
+    }))
   }
 
   const handleAddSubtask = (entryId: string, text: string) => {
-    const updated = data.entries.map((item) => {
-      if (item.id !== entryId) return item
-      const nextSubs = [
-        ...(item.subtasks || []),
-        { id: makeId("sub"), text, done: false },
-      ]
-      return normalizeEntry({ ...item, subtasks: nextSubs }) as ScheduleEntry
-    })
-    persist({ ...data, entries: updated })
+    const subtask = { id: makeId("sub"), text, done: false }
+    void persist((current) => ({
+      ...current,
+      entries: current.entries.map((item) => item.id === entryId
+        ? normalizeEntry({ ...item, subtasks: [...(item.subtasks || []), subtask] }) as ScheduleEntry
+        : item),
+    }))
   }
 
-  const handleSaveEntry = (entry: ScheduleEntry, isEdit: boolean) => {
-    const canBeLinked = entry.kind === "event"
-    const nextEntries = isEdit
-      ? data.entries.map((item) => {
-          if (item.id === entry.id) return entry
-          return !canBeLinked && item.linkId === entry.id
-            ? { ...item, linkId: "" }
-            : item
-        })
-      : [...data.entries, entry]
-
-    if (!persist({ ...data, entries: nextEntries })) return
+  const handleSaveEntry = async (entry: ScheduleEntry, isEdit: boolean) => {
+    const saved = await persist((current) => {
+      if (isEdit && !current.entries.some((item) => item.id === entry.id)) {
+        toast.error("这条安排已在其他窗口删除。")
+        return null
+      }
+      return {
+        ...current,
+        entries: isEdit
+          ? current.entries.map((item) => item.id === entry.id ? mergeEditedFields(item, editingEntry, entry) : item)
+          : [...current.entries, entry],
+      }
+    })
+    if (!saved) return
 
     setSelectedDay(entry.date)
     setMapDate(entry.date)
     setEditorOpen(false)
     setEditingEntry(null)
+    if (tab === "all" && filter !== "all") setFilter(entry.kind)
     toast.success(isEdit ? "安排已更新" : "已添加新安排")
 
     if (tab === "map") {
@@ -242,14 +268,19 @@ export function App() {
     }
   }
 
-  const handleDeleteEntry = (id: string) => {
-    const deleted = data.entries.find((item) => item.id === id)
-    if (!deleted) return
-    const linkedChildIds = new Set(
-      data.entries.filter((item) => item.linkId === id).map((item) => item.id)
-    )
-    const remaining = withoutEntries(data.entries, new Set([id]))
-    if (!persist({ ...data, entries: remaining })) return
+  const handleDeleteEntry = async (id: string) => {
+    const removed: { entry?: ScheduleEntry; children: Set<string>; goals: Set<string> } = {
+      children: new Set(), goals: new Set(),
+    }
+    const saved = await persist((current) => {
+      removed.entry = current.entries.find((item) => item.id === id)
+      if (!removed.entry) return null
+      removed.children = new Set(current.entries.filter((item) => item.linkId === id).map((item) => item.id))
+      removed.goals = new Set(current.goals.filter((item) => item.linkedEntryId === id).map((item) => item.id))
+      return { ...current, entries: withoutEntries(current.entries, new Set([id])) }
+    })
+    const deleted = removed.entry
+    if (!saved || !deleted) return
 
     setDetailId((curr) => (curr === id ? null : curr))
     setEditorOpen(false)
@@ -258,130 +289,158 @@ export function App() {
     toast(`已删除「${deleted.title}」`, {
       action: {
         label: "撤销",
-        onClick: () => {
-          setData((curr) => {
-            if (curr.entries.some((e) => e.id === deleted.id)) return curr
-            const reattached = curr.entries.map((item) =>
-              linkedChildIds.has(item.id) && !item.linkId
-                ? { ...item, linkId: deleted.id }
-                : item
-            )
-            try {
-              return saveSchedule({
-                ...curr,
-                entries: [...reattached, deleted],
-              }) as ScheduleData
-            } catch {
-              return curr
+        onClick: async () => {
+          if (await persist((current) => {
+            if (current.entries.some((item) => item.id === id)) return null
+            return {
+              ...current,
+              entries: [...current.entries.map((item) => removed.children.has(item.id) && !item.linkId
+                ? { ...item, linkId: id } : item), deleted],
+              goals: current.goals.map((item) => removed.goals.has(item.id) && !item.linkedEntryId
+                ? { ...item, linkedEntryId: id } : item),
             }
-          })
-          toast.success("已恢复删除的安排")
+          })) toast.success("已恢复删除的安排")
         },
       },
     })
   }
 
   // Goal & Check-in handlers
-  const handleSaveGoal = (goal: Goal, isEdit: boolean) => {
-    const nextGoals = isEdit
-      ? data.goals.map((g) => (g.id === goal.id ? goal : g))
-      : [...data.goals, goal]
-    const auto = applyGoalAutoCompletion(nextGoals, data.checkIns, dateKey())
-    if (!persist({ ...data, goals: auto.goals as Goal[] })) return
+  const handleSaveGoal = async (goal: Goal, isEdit: boolean) => {
+    const saved = await persist((current) => {
+      if (isEdit && !current.goals.some((item) => item.id === goal.id)) {
+        toast.error("这个目标已在其他窗口删除。")
+        return null
+      }
+      const existing = current.goals.find((item) => item.id === goal.id)
+      const updated = existing ? mergeEditedFields(existing, editingGoal, goal) : goal
+      const ready = reconcileGoalCompletion(updated, current.checkIns) as Goal
+      return { ...current, goals: existing
+        ? current.goals.map((item) => item.id === goal.id ? ready : item)
+        : [...current.goals, ready] }
+    })
+    if (!saved) return
     setGoalEditorOpen(false)
     setEditingGoal(null)
     toast.success(isEdit ? "目标已更新" : "已创建新目标")
   }
 
-  const handleDeleteGoal = (id: string) => {
-    const target = data.goals.find((g) => g.id === id)
-    if (!target) return
-    const nextGoals = data.goals.filter((g) => g.id !== id)
-    const nextCheckIns = data.checkIns.filter((c) => c.goalId !== id)
-    if (!persist({ ...data, goals: nextGoals, checkIns: nextCheckIns })) return
+  const handleDeleteGoal = async (id: string) => {
+    const removed: { goal?: Goal; checkIns: GoalCheckIn[] } = { checkIns: [] }
+    const saved = await persist((current) => {
+      removed.goal = current.goals.find((item) => item.id === id)
+      if (!removed.goal) return null
+      removed.checkIns = current.checkIns.filter((item) => item.goalId === id)
+      return {
+        ...current,
+        goals: current.goals.filter((item) => item.id !== id),
+        checkIns: current.checkIns.filter((item) => item.goalId !== id),
+      }
+    })
+    const deleted = removed.goal
+    if (!saved || !deleted) return
     setGoalEditorOpen(false)
     setEditingGoal(null)
-    toast(`已删除目标「${target.title}」`)
+    toast(`已删除目标「${deleted.title}」及其打卡记录`, {
+      action: {
+        label: "撤销",
+        onClick: async () => {
+          if (await persist((current) => current.goals.some((item) => item.id === id) ? null : {
+            ...current,
+            goals: [...current.goals, deleted],
+            checkIns: [...current.checkIns, ...removed.checkIns],
+          })) toast.success("已恢复目标及打卡记录")
+        },
+      },
+    })
   }
 
-  const handleToggleCheckIn = (
+  const updateCheckIn = async (
     goalId: string,
     date: string,
+    action: "add" | "remove" | "edit",
     note?: string,
     value?: number
   ) => {
-    const goal = data.goals.find((g) => g.id === goalId)
+    let message = ""
+    const saved = await persist((current) => {
+      const today = dateKey()
+      const goal = current.goals.find((item) => item.id === goalId)
+      if (!goal || !isDateKey(date) || date > today || !goalActiveOn(goal, date)) {
+        toast.error("请选择目标有效期内且不晚于今天的日期。")
+        return null
+      }
+      const existing = current.checkIns.find((item) => item.goalId === goalId && item.date === date)
+      if ((action === "add" && existing) || (action === "remove" && !existing)) return null
+      if (action !== "remove" && (
+        (goal.ruleType === "total_duration" && (value === undefined || value <= 0)) ||
+        (value !== undefined && (!Number.isFinite(value) || value < 0 || value > 100000))
+      )) {
+        toast.error("请输入有效的打卡数值。")
+        return null
+      }
+      let checkIns: GoalCheckIn[]
+      if (action === "remove") {
+        checkIns = current.checkIns.filter((item) => item.id !== existing?.id)
+        message = `已撤销「${goal.title}」${date} 打卡`
+      } else if (existing) {
+        checkIns = current.checkIns.map((item) => item.id === existing.id ? { ...item, note: note ?? item.note, value } : item)
+        message = `已更新「${goal.title}」打卡记录`
+      } else {
+        checkIns = [...current.checkIns, {
+          id: makeId("ci"), goalId, date, createdAt: new Date().toISOString(), note: note || "", value,
+        }]
+        message = `已打卡「${goal.title}」`
+      }
+      const updated = reconcileGoalCompletion(goal, checkIns, today) as Goal
+      if (goal.status === "active" && updated.status === "completed") message = `恭喜！目标「${goal.title}」已达成并归入战绩`
+      return { ...current, checkIns, goals: current.goals.map((item) => item.id === goalId ? updated : item) }
+    })
+    if (saved) toast.success(message)
+    return saved
+  }
+
+  const handleQuickCheckIn = (goalId: string, date: string) => {
+    const goal = data.goals.find((item) => item.id === goalId)
     if (!goal) return
-    const existing = data.checkIns.find((c) => c.goalId === goalId && c.date === date)
-    let nextCheckIns: GoalCheckIn[]
-
-    if (existing && note === undefined && value === undefined) {
-      // Quick toggle off
-      nextCheckIns = data.checkIns.filter((c) => c.id !== existing.id)
-      if (persist({ ...data, checkIns: nextCheckIns })) {
-        toast(`已撤销「${goal.title}」${date} 打卡`)
-      }
-      return
-    }
-
-    if (existing) {
-      // Update note/value on existing check-in
-      nextCheckIns = data.checkIns.map((c) =>
-        c.id === existing.id ? { ...c, note: note ?? c.note, value } : c
-      )
+    const checked = data.checkIns.some((item) => item.goalId === goalId && item.date === date)
+    if (checked || goal.ruleType !== "total_duration") {
+      void updateCheckIn(goalId, date, checked ? "remove" : "add")
     } else {
-      const effectiveValue =
-        value !== undefined
-          ? value
-          : goal.ruleType === "total_duration"
-            ? 30
-            : undefined
-      const created: GoalCheckIn = {
-        id: makeId("ci"),
-        goalId,
-        date,
-        createdAt: new Date().toISOString(),
-        note: note || "",
-        ...(effectiveValue !== undefined ? { value: effectiveValue } : {}),
-      }
-      nextCheckIns = [...data.checkIns, created]
-    }
-
-    const auto = applyGoalAutoCompletion(data.goals, nextCheckIns, dateKey())
-    if (!persist({ ...data, goals: auto.goals as Goal[], checkIns: nextCheckIns })) return
-
-    if (auto.completed.includes(goalId)) {
-      toast.success(`恭喜！目标「${goal.title}」已达成并归入战绩`)
-    } else {
-      toast.success(existing ? `已更新「${goal.title}」打卡备注` : `已打卡「${goal.title}」`)
+      setCheckInEditor({ goalId, date })
     }
   }
 
-  const handleRestartGoal = (goalId: string) => {
-    const today = dateKey()
-    const nextGoals = data.goals.map((g) =>
-      g.id === goalId
-        ? { ...g, status: "active" as const, startDate: today, completedAt: "" }
-        : g
-    )
-    if (persist({ ...data, goals: nextGoals })) {
+  const handleRestartGoal = async (goalId: string) => {
+    if (await persist((current) => ({
+      ...current,
+      goals: current.goals.map((item) => item.id === goalId
+        ? { ...item, status: "active", startDate: dateKey(), completedAt: "" }
+        : item),
+    }))) {
       toast.success("已开启新一轮目标周期")
     }
   }
 
-  const handleToggleDemo = () => {
-    const demoIds = new Set(data.entries.filter((e) => e.demo).map((e) => e.id))
-    const nextEntries = demoIds.size
-      ? withoutEntries(data.entries, demoIds)
-      : [
-          ...data.entries,
-          ...(exampleEntries(dateKey()) as ScheduleEntry[]).filter(
-            (demo) => !data.entries.some((e) => e.id === demo.id)
-          ),
-        ]
-    if (persist({ ...data, entries: nextEntries })) {
-      toast.success(demoIds.size ? "已清除示例日程" : "已载入示例日程")
+  const handleToggleDemo = async () => {
+    const clear = data.entries.some((item) => item.demo)
+    if (await persist((current) => {
+      const demoIds = new Set(current.entries.filter((item) => item.demo).map((item) => item.id))
+      const entries = clear ? withoutEntries(current.entries, demoIds) : [
+        ...current.entries,
+        ...(exampleEntries(dateKey()) as ScheduleEntry[]).filter((demo) => !current.entries.some((item) => item.id === demo.id)),
+      ]
+      return { ...current, entries }
+    })) {
+      toast.success(clear ? "已清除示例日程" : "已载入示例日程")
     }
+  }
+
+  const finishWelcome = async (keepExamples: boolean) => {
+    if (await persist((current) => keepExamples ? current : {
+      ...current,
+      entries: withoutEntries(current.entries, new Set(current.entries.filter((item) => item.demo).map((item) => item.id))),
+    })) setWelcomeOpen(false)
   }
 
   const handleExportBackup = () => {
@@ -410,53 +469,46 @@ export function App() {
       const imported = normalizeSchedule(
         JSON.parse(await file.text())
       ) as ScheduleData
-      const existingEntryIds = new Set(data.entries.map((e) => e.id))
-      const addedEntries = imported.entries.filter((e) => !existingEntryIds.has(e.id))
-      const existingGoalIds = new Set(data.goals.map((g) => g.id))
-      const addedGoals = (imported.goals || []).filter((g) => !existingGoalIds.has(g.id))
-      const existingCheckInKeys = new Set(
-        data.checkIns.map((c) => `${c.goalId}|${c.date}`)
-      )
-      const addedCheckIns = (imported.checkIns || []).filter(
-        (c) => !existingCheckInKeys.has(`${c.goalId}|${c.date}`)
-      )
-
-      if (!addedEntries.length && !addedGoals.length && !addedCheckIns.length) {
-        toast.info("没有新增记录，同编号数据已保留")
-        return
-      }
-
-      const addedEntryIds = new Set(addedEntries.map((e) => e.id))
-      const addedGoalIds = new Set(addedGoals.map((g) => g.id))
-      const addedCheckInIds = new Set(addedCheckIns.map((c) => c.id))
-
-      if (
-        persist({
-          ...data,
-          entries: [...data.entries, ...addedEntries],
-          goals: [...data.goals, ...addedGoals],
-          checkIns: [...data.checkIns, ...addedCheckIns],
-        })
-      ) {
+      const addedEntryIds = new Set<string>()
+      const addedGoalIds = new Set<string>()
+      const addedCheckInIds = new Set<string>()
+      const saved = await persist((current) => {
+        const existingEntryIds = new Set(current.entries.map((item) => item.id))
+        const existingGoalIds = new Set(current.goals.map((item) => item.id))
+        const existingCheckInKeys = new Set(current.checkIns.map((item) => `${item.goalId}|${item.date}`))
+        const existingCheckInIds = new Set(current.checkIns.map((item) => item.id))
+        const addedEntries = imported.entries.filter((item) => !existingEntryIds.has(item.id))
+        const addedGoals = imported.goals.filter((item) => !existingGoalIds.has(item.id))
+        const addedCheckIns = imported.checkIns.filter((item) =>
+          !existingCheckInKeys.has(`${item.goalId}|${item.date}`) && !existingCheckInIds.has(item.id)
+        )
+        if (!addedEntries.length && !addedGoals.length && !addedCheckIns.length) {
+          toast.info("没有新增记录，同编号数据已保留")
+          return null
+        }
+        addedEntries.forEach((item) => addedEntryIds.add(item.id))
+        addedGoals.forEach((item) => addedGoalIds.add(item.id))
+        addedCheckIns.forEach((item) => addedCheckInIds.add(item.id))
+        return {
+          ...current,
+          entries: [...current.entries, ...addedEntries],
+          goals: [...current.goals, ...addedGoals],
+          checkIns: [...current.checkIns, ...addedCheckIns],
+        }
+      })
+      if (saved) {
         toast(
-          `已导入 ${addedEntries.length} 项安排、${addedGoals.length} 个目标、${addedCheckIns.length} 条打卡`,
+          `已导入 ${addedEntryIds.size} 项安排、${addedGoalIds.size} 个目标、${addedCheckInIds.size} 条打卡`,
           {
             action: {
               label: "撤销",
-              onClick: () => {
-                setData((curr) => {
-                  try {
-                    return saveSchedule({
-                      ...curr,
-                      entries: withoutEntries(curr.entries, addedEntryIds),
-                      goals: curr.goals.filter((g) => !addedGoalIds.has(g.id)),
-                      checkIns: curr.checkIns.filter((c) => !addedCheckInIds.has(c.id)),
-                    }) as ScheduleData
-                  } catch {
-                    return curr
-                  }
-                })
-                toast.success("已撤销导入")
+              onClick: async () => {
+                if (await persist((current) => ({
+                  ...current,
+                  entries: withoutEntries(current.entries, addedEntryIds),
+                  goals: current.goals.filter((item) => !addedGoalIds.has(item.id)),
+                  checkIns: current.checkIns.filter((item) => !addedCheckInIds.has(item.id)),
+                }))) toast.success("已撤销导入")
               },
             },
           }
@@ -476,11 +528,14 @@ export function App() {
     [visibleEntries, detailId]
   )
 
-  const openNewEditor = (overrideDate?: string) => {
+  const openNewEditor = () => {
     setEditingEntry(null)
-    setEditorDefaultDate(overrideDate || (tab === "calendar" ? selectedDay : mapDate))
+    setEditorDefaultDate(tab === "calendar" ? selectedDay : tab === "map" ? mapDate : dateKey())
+    setEditorDefaultKind(tab === "all" && filter !== "all" ? filter : "event")
     setEditorOpen(true)
   }
+
+  const checkInGoal = data.goals.find((goal) => goal.id === checkInEditor?.goalId)
 
   return (
     <TooltipProvider delay={180}>
@@ -493,10 +548,15 @@ export function App() {
         {/* Single-Row Floating Glass Top Bar */}
         <header
           aria-label="顶栏导航"
-          className="pointer-events-none fixed inset-x-3 top-[max(0.65rem,env(safe-area-inset-top))] z-30 grid h-12 grid-cols-[1fr_auto_1fr] items-center gap-2"
+          className={cn(
+            "pointer-events-none fixed inset-x-3 top-[max(0.65rem,env(safe-area-inset-top))] z-30 grid items-center gap-x-2",
+            tab === "map"
+              ? "grid-cols-[minmax(0,1fr)_auto] grid-rows-[48px_40px] sm:h-12 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] sm:grid-rows-1"
+              : "h-12 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]"
+          )}
         >
           {/* Left: Shared Space Switcher on Map & Calendar */}
-          <div className="justify-self-start">
+          <div className="col-start-1 row-start-1 min-w-0 justify-self-start">
             {(tab === "map" || tab === "calendar") && (
               <SpaceSwitcher
                 spaceId={spaceId}
@@ -508,7 +568,7 @@ export function App() {
           </div>
 
           {/* Center: 4-Segment Zoom ToggleGroup in Map View, or Page Title Pill */}
-          <div className="justify-self-center">
+          <div className={cn("justify-self-center", tab === "map" ? "col-span-2 col-start-1 row-start-2 sm:col-span-1 sm:col-start-2 sm:row-start-1" : "col-start-2 row-start-1")}>
             {tab === "map" ? (
               <div className="glass-pill-surface pointer-events-auto rounded-full p-1">
                 <ToggleGroup
@@ -532,22 +592,17 @@ export function App() {
                   ))}
                 </ToggleGroup>
               </div>
-            ) : (
+            ) : tab === "calendar" ? null : (
               <div className="glass-pill-surface pointer-events-auto inline-flex h-10 items-center gap-1.5 rounded-full px-4 text-xs font-semibold text-foreground">
-                {tab === "calendar" ? (
-                  <>
-                    <CalendarDaysIcon className="size-3.5 text-(--brand)" />
-                    <span>日历视图</span>
-                  </>
-                ) : tab === "goals" ? (
+                {tab === "goals" ? (
                   <>
                     <TargetIcon className="size-3.5 text-(--brand)" />
-                    <span>目标打卡</span>
+                    <span>目标</span>
                   </>
                 ) : (
                   <>
                     <LayoutGridIcon className="size-3.5 text-(--brand)" />
-                    <span>全部事项</span>
+                    <span>全部</span>
                   </>
                 )}
               </div>
@@ -555,7 +610,7 @@ export function App() {
           </div>
 
           {/* Right: Settings */}
-          <div className="justify-self-end">
+          <div className={cn("row-start-1 justify-self-end", tab === "map" ? "col-start-2 sm:col-start-3" : "col-start-3")}>
             <Button
               variant="outline"
               size="sm"
@@ -605,21 +660,20 @@ export function App() {
               showLunar={data.preferences?.showLunar ?? false}
               onSelectDay={setSelectedDay}
               onExpandedChange={(expanded) =>
-                persist({
-                  ...data,
-                  preferences: { ...data.preferences, calendarExpanded: expanded },
-                })
+                void persist((current) => ({
+                  ...current,
+                  preferences: { ...current.preferences, calendarExpanded: expanded },
+                }))
               }
               onShowLunarChange={(showLunar) =>
-                persist({
-                  ...data,
-                  preferences: { ...data.preferences, showLunar },
-                })
+                void persist((current) => ({
+                  ...current,
+                  preferences: { ...current.preferences, showLunar },
+                }))
               }
               onOpenDetail={(id) => setDetailId(id)}
               onToggleDone={handleToggleDone}
-              onQuickCheckIn={(goalId, day) => handleToggleCheckIn(goalId, day)}
-              onNewEntry={openNewEditor}
+              onQuickCheckIn={handleQuickCheckIn}
             />
           )}
 
@@ -636,7 +690,8 @@ export function App() {
                 setEditingGoal(goal)
                 setGoalEditorOpen(true)
               }}
-              onToggleCheckIn={handleToggleCheckIn}
+              onToggleCheckIn={handleQuickCheckIn}
+              onDetailedCheckIn={(goalId, date) => setCheckInEditor({ goalId, date })}
               onRestartGoal={handleRestartGoal}
             />
           )}
@@ -647,7 +702,7 @@ export function App() {
               filter={filter}
               onFilterChange={setFilter}
               onOpenDetail={(id) => setDetailId(id)}
-              onNewEntry={() => openNewEditor()}
+              onNewEntry={openNewEditor}
             />
           )}
         </main>
@@ -693,7 +748,7 @@ export function App() {
                 <Button
                   size="icon-lg"
                   aria-label="新建安排"
-                  onClick={() => openNewEditor()}
+                  onClick={openNewEditor}
                   className="mx-0.5 size-11.5 rounded-full bg-primary text-primary-foreground shadow-lg hover:bg-primary/90"
                 />
               }
@@ -764,6 +819,7 @@ export function App() {
         open={editorOpen}
         editingEntry={editingEntry}
         defaultDate={editorDefaultDate}
+        defaultKind={editorDefaultKind}
         allEntries={data.entries}
         onOpenChange={(open) => {
           setEditorOpen(open)
@@ -791,7 +847,7 @@ export function App() {
         onOpenChange={setSettingsOpen}
         theme={data.theme}
         onThemeChange={(theme) => {
-          persist({ ...data, theme })
+          void persist((current) => ({ ...current, theme }))
         }}
         hasDemo={data.entries.some((entry) => entry.demo)}
         onToggleDemo={handleToggleDemo}
@@ -799,7 +855,33 @@ export function App() {
         onImportFile={handleImportFile}
       />
 
-      <Toaster theme={resolvedTheme} position="bottom-center" offset={88} />
+      {checkInEditor && checkInGoal && (
+        <GoalCheckInDialog
+          key={`${checkInEditor.goalId}:${checkInEditor.date}`}
+          goal={checkInGoal}
+          initialDate={checkInEditor.date}
+          checkIns={data.checkIns}
+          onClose={() => setCheckInEditor(null)}
+          onSave={(date, note, value) => updateCheckIn(checkInGoal.id, date, "edit", note, value)}
+          onRemove={(date) => updateCheckIn(checkInGoal.id, date, "remove")}
+        />
+      )}
+
+      <Dialog open={welcomeOpen} onOpenChange={(open) => { if (!open) void finishWelcome(true) }}>
+        <DialogContent className="glass-panel-surface rounded-3xl" showCloseButton={false}>
+          <DialogHeader>
+            <DialogTitle>开始使用 TimeScape</DialogTitle>
+            <DialogDescription>可以先看看示例日程，也可以从空日程开始。示例可随时在设置中加载或清除。</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => void finishWelcome(true)}>体验示例</Button>
+            <Button onClick={() => void finishWelcome(false)}>使用空日程</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Toaster theme={resolvedTheme} position="bottom-center" offset={88}
+        mobileOffset={{ bottom: `calc(${tab === "map" ? "14rem" : "5.5rem"} + env(safe-area-inset-bottom))` }} />
     </TooltipProvider>
   )
 }

@@ -171,6 +171,7 @@ export function AllView({
                         <KindIcon data-icon="inline-start" />
                         {KIND_META[entry.kind].shortLabel}
                       </Badge>
+                      {entry.demo && <Badge variant="outline">示例</Badge>}
                       {ms && (
                         <Badge
                           variant="secondary"

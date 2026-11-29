@@ -5,6 +5,7 @@ import {
   computeGoalStats,
   formatDuration,
   normalizeGoal,
+  reconcileGoalCompletion,
   validateGoal,
 } from '../src/data/goals.js';
 import { normalizeSchedule } from '../src/data/repository.js';
@@ -39,6 +40,9 @@ test('总次数型目标统计与达标自动流转 completed', () => {
   assert.deepEqual(completed, ['g-words']);
   assert.equal(goals[0].status, 'completed');
   assert.equal(goals[0].completedAt, '2026-11-27T10:00:00Z');
+  const afterUndo = reconcileGoalCompletion(goals[0], checkIns, today);
+  assert.equal(afterUndo.status, 'active');
+  assert.equal(afterUndo.completedAt, '');
 });
 
 test('总时长型与周期频次型目标计算及达标自动流转准确', () => {

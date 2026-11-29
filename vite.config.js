@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
+import { VitePWA } from 'vite-plugin-pwa';
 import { GET as health } from './api/health.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -36,6 +37,15 @@ export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    VitePWA({
+      manifest: false,
+      injectRegister: 'inline',
+      workbox: {
+        globPatterns: ['**/*.{html,js,css,png,webmanifest,woff2}'],
+        navigateFallbackAllowlist: [/^\/(?:index\.html)?(?:\?|$)/],
+        clientsClaim: true,
+      },
+    }),
     { name: 'timescape-local-api', configureServer: apiMiddleware, configurePreviewServer: apiMiddleware },
   ],
   resolve: {

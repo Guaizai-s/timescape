@@ -34,6 +34,10 @@ export function getYearOverviewPxPerDay(viewportWidth = 1024) {
   return Math.max(0.85, Math.min(2.6, (safeWidth - 40) / 425));
 }
 
+export function mapEntryTitle(entry) {
+  return entry.demo ? `示例 · ${entry.title}` : entry.title;
+}
+
 export function estimateTextWidth(text = '', fontSize = 12) {
   let total = 0;
   for (const ch of String(text)) {
@@ -145,16 +149,16 @@ function layoutSwimlanes(entries, today, pxPerDay, level) {
         displayMode = 'milestone-card';
         height = 50;
         const badgeText = countdown ? countdown.shortLabel : '';
-        minWidthPx = Math.max(146, Math.min(240, estimateTextWidth(entry.title, 13) + estimateTextWidth(badgeText, 11) + 52));
+        minWidthPx = Math.max(146, Math.min(240, estimateTextWidth(mapEntryTitle(entry), 13) + estimateTextWidth(badgeText, 11) + 52));
       } else {
         displayMode = 'capsule';
         height = parentId ? 28 : 32;
-        minWidthPx = Math.max(88, Math.min(184, estimateTextWidth(entry.title, 12) + 28));
+        minWidthPx = Math.max(88, Math.min(184, estimateTextWidth(mapEntryTitle(entry), 12) + 28));
       }
     } else if (milestone && !parentId) {
       displayMode = 'milestone-card';
       height = NODE_HEIGHT;
-      minWidthPx = Math.max(CARD_WIDTH, Math.min(260, estimateTextWidth(entry.title, 13) + 96));
+      minWidthPx = Math.max(CARD_WIDTH, Math.min(260, estimateTextWidth(mapEntryTitle(entry), 13) + 96));
     }
 
     const width = Math.max(minWidthPx, (interval.end - interval.start) * pxPerDay);
@@ -297,7 +301,7 @@ function layoutQuarter(entries, today, pxPerDay) {
       124,
       Math.min(
         260,
-        estimateTextWidth(entry.title, 12)
+        estimateTextWidth(mapEntryTitle(entry), 12)
           + estimateTextWidth(shortDate, 11)
           + estimateTextWidth(countdown.shortLabel, 11)
           + 46,
@@ -402,7 +406,7 @@ function layoutYear(entries, today, pxPerDay) {
     const barSpanDays = barWidthPx / pxPerDay;
     const barStartDay = targetDay - barSpanDays;
     const shortDate = shortDateLabel(entry.date, referenceYear);
-    const labelText = `${entry.title} ${shortDate}`;
+    const labelText = `${mapEntryTitle(entry)} ${shortDate}`;
     const labelWidthPx = estimateTextWidth(labelText, 12) + 18;
     const labelPlacement = barWidthPx >= labelWidthPx + 24 ? 'inside' : 'right';
     const occupiedWidthPx = labelPlacement === 'inside'
